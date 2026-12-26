@@ -63,6 +63,11 @@ export async function load() {
       [events, plans] = (await Promise.all(["events", "planned-packs"].map((name) => newest(name, getToken())))).map((file) => file.list);
     } catch (err) { console.warn("Using the published events", err); }
   }
+  // Maps that were just added to a planned pack aren't in the collector's files yet, so get their names from BeatSaver.
+  const waiting = [...new Set(plans.flatMap((plan) => plan.maps))].filter((id) => !maps[id] && !packMaps[id]);
+  try {
+    for (let i = 0; i < waiting.length; i += 50) for (const map of await lookUp(waiting.slice(i, i + 50))) packMaps[map.id] = map;
+  } catch (err) { console.warn("Couldn't look up new maps", err); }
   return { totals, maps, daily, autoEvents, events, playlists, plans, packMaps, packDaily };
 }
 
@@ -84,13 +89,17 @@ async function update(name, change, message) {
 export const updateEvents = (change, message) => update("events", (all) => change(all).sort((a, b) => a.date.localeCompare(b.date)), message);
 export const updatePlans = (change, message) => update("planned-packs", change, message);
 
-// Looks up maps on BeatSaver that the collector doesn't know yet. Maps that aren't published are left out.
-export async function lookUp(ids) {
-  const res = await fetch(`https://api.beatsaver.com/maps/ids/${ids.join(",")}`);
+async function beatSaver(path) {
+  const res = await fetch(`https://api.beatsaver.com${path}`);
   if (!res.ok) throw new Error(`BeatSaver answered with an error (${res.status}).`);
-  return Object.values(await res.json()).filter(Boolean).map((map) => ({
-    id: map.id, name: map.name, song: map.metadata.songName.trim(), sub: map.metadata.songSubName.trim(), artist: map.metadata.songAuthorName.trim(),
-    mappers: [map.uploader, ...(map.collaborators ?? [])].map(({ id, name }) => ({ id, name })),
-    uploaded: map.uploaded, curatedAt: map.curatedAt ?? null, cover: map.versions.find((v) => v.state === "Published")?.coverURL ?? null,
-  }));
+  return res.json();
 }
+const fromBeatSaver = (map) => ({
+  id: map.id, name: map.name, song: map.metadata.songName.trim(), sub: map.metadata.songSubName.trim(), artist: map.metadata.songAuthorName.trim(),
+  mappers: [map.uploader, ...(map.collaborators ?? [])].map(({ id, name }) => ({ id, name })),
+  uploaded: map.uploaded, curatedAt: map.curatedAt ?? null, cover: map.versions.find((v) => v.state === "Published")?.coverURL ?? null,
+});
+
+// Looks up maps that the collector doesn't know yet. Maps that aren't published are left out.
+export const lookUp = async (ids) => Object.values(await beatSaver(`/maps/ids/${ids.join(",")}`)).filter(Boolean).map(fromBeatSaver);
+export const searchMaps = async (text) => (await beatSaver(`/search/text/0?sortOrder=Relevance&q=${encodeURIComponent(text)}`)).docs.map(fromBeatSaver);

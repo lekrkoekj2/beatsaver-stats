@@ -3,7 +3,7 @@ import { REPO, TIME_ZONE } from "./config.js";
 import { h } from "./dom.js";
 import { icon } from "./icons.js";
 import { buildShell, setGlow, setLocked, updateShell } from "./shell.js";
-import { clearToken, getToken, load, lookUp, unlock, updateEvents, updatePlans } from "./store.js";
+import { clearToken, getToken, load, lookUp, searchMaps, unlock, updateEvents, updatePlans } from "./store.js";
 
 const main = document.getElementById("main");
 
@@ -446,11 +446,12 @@ function dropdown(label, options, value, onchange) {
 // A field to type in, with the matching options below it. options: [{ value, text, search, content }]
 let pickers = 0;
 // With `adds`, every choice is passed on and the field is emptied for the next one. `ontext` gets pasted text first, and says if it used it.
-function picker(label, options, value, onchange, placeholder, { adds = false, ontext } = {}) {
+// `more` looks further than the options, while you type.
+function picker(label, options, value, onchange, placeholder, { adds = false, ontext, more } = {}) {
   const all = () => (typeof options === "function" ? options() : options);
   const id = `picker-${++pickers}`;
   const plain = (text) => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-  let shown = [], active = -1;
+  let shown = [], active = -1, search = 0;
   const textOf = () => (adds ? "" : all().find((o) => o.value === value)?.text ?? "");
   const list = h("div", { class: "options", id, role: "listbox", "aria-label": label, hidden: true, onpointerdown: (e) => e.preventDefault() }); // keeps the focus in the field
   const mark = (i) => {
@@ -464,14 +465,29 @@ function picker(label, options, value, onchange, placeholder, { adds = false, on
   const open = (query) => {
     const words = plain(query).split(/\s+/).filter(Boolean);
     shown = all().filter((o) => words.every((w) => plain(o.search).includes(w)));
-    list.replaceChildren(...(shown.length ? shown.map((o, i) => h("div", { class: "option", role: "option", id: `${id}-${i}`, onclick: () => choose(o) }, o.content()))
-      : [h("p", { class: "dim" }, "Nothing found.")]));
+    const further = more && query.trim().length > 1;
+    fill(further ? "Searching BeatSaver…" : null);
     list.hidden = false;
     input.setAttribute("aria-expanded", "true");
-    active = -1;
     mark(words.length ? 0 : shown.findIndex((o) => o.value === value));
+    const mine = ++search;
+    if (further) setTimeout(async () => {
+      if (mine !== search) return; // typed on, or closed
+      let found = [], problem = null;
+      try { found = await more(query.trim()); } catch (err) { problem = `Couldn't search BeatSaver. ${err.message}`; }
+      if (mine !== search) return;
+      const at = Math.max(active, 0);
+      shown.push(...found.filter((o) => !shown.some((x) => x.value === o.value)));
+      fill(problem);
+      mark(at);
+    }, 350);
   };
-  const close = () => { list.hidden = true; input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); input.value = textOf(); };
+  const fill = (note) => {
+    active = -1;
+    list.replaceChildren(...shown.map((o, i) => h("div", { class: "option", role: "option", id: `${id}-${i}`, onclick: () => choose(o) }, o.content())));
+    if (note || !shown.length) list.append(h("p", { class: "dim" }, note ?? "Nothing found."));
+  };
+  const close = () => { search++; list.hidden = true; input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); input.value = textOf(); };
   const set = (next) => { if (adds) { if (next != null) onchange(next); } else if (next !== value) { value = next; onchange(value); } };
   const choose = (o) => { set(o.value); close(); };
   const input = h("input", {
@@ -603,7 +619,7 @@ function popup(title, fields, { save, remove }) {
 }
 
 // Map ids in a pasted text: BeatSaver links and "!bsr" codes.
-const mapIdsIn = (text) => [...text.matchAll(/(?:beatsaver\.com\/(?:maps|beatmap)\/|!bsr\s+)([0-9a-f]+)/gi)].map((m) => m[1].toLowerCase());
+const mapIdsIn = (text) => [...text.matchAll(/(?:beatsaver\.com\/(?:maps|beatmap)\/|!?\bbsr\s+)([0-9a-f]+)/gi)].map((m) => m[1].toLowerCase());
 
 const playlistUrl = (id) => `https://beatsaver.com/playlists/${id}`;
 
@@ -648,8 +664,15 @@ function editPlan(plan) {
   };
   const search = picker("Maps", () => [...Object.values(db.maps), ...Object.values(db.packMaps)].filter((m) => !maps.includes(m.id))
     .sort((a, b) => b.uploaded.localeCompare(a.uploaded)).map((m) => ({ ...mapOption(m), value: m.id })),
-  null, (mapId) => add([mapId]), "Search, or paste BeatSaver links", {
-    adds: true, ontext: (text) => { const ids = mapIdsIn(text); if (ids.length) add(ids); return ids.length > 0; },
+  null, (mapId) => add([mapId]), "Name, link or !bsr code", {
+    adds: true,
+    more: async (query) => {
+      const code = query.match(/^(?:!?bsr\s+)?([0-9a-f]{1,6})$/i)?.[1].toLowerCase();
+      const [byCode, byName] = await Promise.all([code ? lookUp([code]) : [], /^!?bsr\b/i.test(query) ? [] : searchMaps(query)]);
+      return [...byCode, ...byName].filter((m, i, all) => !maps.includes(m.id) && all.findIndex((x) => x.id === m.id) === i)
+        .map((m) => ({ value: m.id, content: () => [cover(m, 32), h("span", {}, mapName(m)), h("span", { class: "dim" }, m.mappers[0].name)] }));
+    },
+    ontext: (text) => { const ids = mapIdsIn(text); if (ids.length) add(ids); return ids.length > 0; },
   });
   draw();
 
