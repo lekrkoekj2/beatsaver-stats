@@ -9,12 +9,13 @@ const sha = async (bytes: Uint8Array<ArrayBuffer>) =>
 
 async function api(req: Request, path: string) {
   if (req.headers.get("authorization") === "Bearer bad") return new Response("{}", { status: 401 });
-  if (path === "contents/data/events.json") {
-    const url = new URL("data/events.json", site);
-    const bytes = await Deno.readFile(url);
-    if (req.method === "GET") return Response.json({ sha: await sha(bytes), content: btoa(String.fromCharCode(...bytes)) });
+  const file = path.match(/^contents\/(data\/(?:events|planned-packs)\.json)$/)?.[1];
+  if (file) {
+    const url = new URL(file, site);
+    const bytes = await Deno.readFile(url).catch(() => null);
+    if (req.method === "GET") return !bytes ? new Response("{}", { status: 404 }) : Response.json({ sha: await sha(bytes), content: btoa(String.fromCharCode(...bytes)) });
     const body = await req.json();
-    if (body.sha !== await sha(bytes)) return new Response("{}", { status: 409 });
+    if (body.sha !== (bytes ? await sha(bytes) : undefined)) return new Response("{}", { status: 409 });
     await Deno.writeFile(url, Uint8Array.from(atob(body.content), (c) => c.charCodeAt(0)));
     return Response.json({});
   }
@@ -26,10 +27,10 @@ Deno.serve({ port: 8123, hostname: "localhost" }, async (req) => {
   const match = pathname.match(/^\/api\/repos\/[^/]+\/[^/]+\/(.+)$/);
   if (match) return api(req, match[1]);
   const name = pathname === "/" ? "index.html" : pathname.slice(1);
-  if (!/^([\w-]+|data\/[\w-]+|data\/daily\/[\d-]+)\.(html|js|css|svg|json)$/.test(name)) return new Response("Not found", { status: 404 });
+  if (!/^([\w-]+|data\/[\w-]+|data\/(?:pack-)?daily\/[\d-]+)\.(html|js|css|svg|json)$/.test(name)) return new Response("Not found", { status: 404 });
   try {
     return new Response(await Deno.readFile(new URL(name, site)), {
-      headers: { "content-type": TYPES[name.split(".")[1]], "cache-control": "no-store" },
+      headers: { "content-type": TYPES[name.split(".").at(-1)!], "cache-control": "no-store" },
     });
   } catch {
     return new Response("Not found", { status: 404 });

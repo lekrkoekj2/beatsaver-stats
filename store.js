@@ -2,7 +2,7 @@
 import { BRANCH, REPO } from "./config.js";
 
 const local = location.hostname === "localhost";
-const eventsUrl = `${local ? "/api" : "https://api.github.com"}/repos/${REPO}/contents/data/events.json`;
+const fileUrl = (name) => `${local ? "/api" : "https://api.github.com"}/repos/${REPO}/contents/data/${name}.json`;
 const TOKEN_KEY = "beatsaver-stats-token";
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
@@ -14,19 +14,18 @@ async function read(name) {
   return res.json();
 }
 
-async function callEvents(token, options = {}, query = "") {
-  const res = await fetch(eventsUrl + query, {
+async function call(name, token, options = {}, query = "") {
+  const res = await fetch(fileUrl(name) + query, {
     cache: "no-store",
     ...options,
     headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
   });
   if (res.status === 401) throw new Error("GitHub doesn't accept this token. It may be mistyped or expired.");
-  if (res.status === 403 || res.status === 404) {
-    throw new Error("This token isn't allowed to save events. It needs read and write access to Contents of this repository.");
-  }
+  if (res.status === 403) throw new Error("This token isn't allowed to save. It needs read and write access to Contents of this repository.");
   return res;
 }
 async function ok(res) {
+  if (res.status === 404) throw new Error("GitHub can't find the stats with this token. It needs read and write access to Contents of this repository.");
   if (!res.ok) throw new Error(`GitHub answered with an error (${res.status}).`);
   return res;
 }
@@ -34,42 +33,64 @@ async function ok(res) {
 const decode = (b64) => new TextDecoder().decode(Uint8Array.from(atob(b64.replace(/\s/g, "")), (c) => c.charCodeAt(0)));
 const encode = (text) => btoa(Array.from(new TextEncoder().encode(text), (b) => String.fromCharCode(b)).join(""));
 
-async function newestEvents(token) {
-  const file = await (await ok(await callEvents(token, {}, `?ref=${BRANCH}`))).json();
-  return { sha: file.sha, events: JSON.parse(decode(file.content)) };
+async function newest(name, token) {
+  const res = await call(name, token, {}, `?ref=${BRANCH}`);
+  if (res.status === 404 && name !== "events") {
+    await newest("events", token); // throws if the token is the problem
+    return { list: [] }; // the file isn't there yet, saving creates it
+  }
+  const file = await (await ok(res)).json();
+  return { sha: file.sha, list: JSON.parse(decode(file.content)) };
 }
 
 // Checks the token before keeping it.
 export async function unlock(token) {
-  await newestEvents(token);
+  await newest("events", token);
   localStorage.setItem(TOKEN_KEY, token);
 }
 
 export async function load() {
-  const [totals, maps, autoEvents, published] = await Promise.all(["totals", "maps", "auto-events", "events"].map(read));
+  const [totals, maps, autoEvents, publishedEvents, playlists, packMaps, publishedPlans] =
+    await Promise.all(["totals", "maps", "auto-events", "events", "packs", "pack-maps", "planned-packs"].map(read));
   // Days with a map count come from the collector, which also stores every map in a file per month.
   const months = [...new Set(Object.keys(totals).filter((d) => totals[d].maps != null).map((d) => d.slice(0, 7)))].sort();
-  const daily = Object.assign({}, ...await Promise.all(months.map((m) => read(`daily/${m}`))));
-  let events = published;
+  const readDays = async (folder) => Object.assign({}, ...await Promise.all(months.map((m) => read(`${folder}/${m}`))));
+  const [daily, packDaily] = await Promise.all([readDays("daily"), readDays("pack-daily")]);
+  let events = publishedEvents, plans = publishedPlans;
   if (getToken()) {
-    // The published site lags a minute or so behind a saved event, so ask GitHub directly.
-    try { ({ events } = await newestEvents(getToken())); } catch (err) { console.warn("Using the published events", err); }
+    // The published site lags a minute or so behind something you saved, so ask GitHub directly.
+    try {
+      [events, plans] = (await Promise.all(["events", "planned-packs"].map((name) => newest(name, getToken())))).map((file) => file.list);
+    } catch (err) { console.warn("Using the published events", err); }
   }
-  return { totals, maps, daily, autoEvents, events };
+  return { totals, maps, daily, autoEvents, events, playlists, plans, packMaps, packDaily };
 }
 
-// Applies `change` to the newest version of the manual events, so edits from another device are kept.
-export async function updateEvents(change, message) {
+// Applies `change` to the newest version of a list, so edits from another device are kept.
+async function update(name, change, message) {
   const token = getToken();
   for (let attempt = 1; ; attempt++) {
-    const file = await newestEvents(token);
-    const events = change(file.events).sort((a, b) => a.date.localeCompare(b.date));
-    const content = encode(`[\n${events.map((e) => JSON.stringify(e)).join(",\n")}\n]\n`);
-    const res = await callEvents(token, {
+    const file = await newest(name, token);
+    const list = change(file.list);
+    const content = encode(`[\n${list.map((e) => JSON.stringify(e)).join(",\n")}\n]\n`);
+    const res = await call(name, token, {
       method: "PUT",
       body: JSON.stringify({ message, content, sha: file.sha, branch: BRANCH }),
     });
-    if (res.ok) return events;
+    if (res.ok) return list;
     if (![409, 422].includes(res.status) || attempt === 4) await ok(res);
   }
+}
+export const updateEvents = (change, message) => update("events", (all) => change(all).sort((a, b) => a.date.localeCompare(b.date)), message);
+export const updatePlans = (change, message) => update("planned-packs", change, message);
+
+// Looks up maps on BeatSaver that the collector doesn't know yet. Maps that aren't published are left out.
+export async function lookUp(ids) {
+  const res = await fetch(`https://api.beatsaver.com/maps/ids/${ids.join(",")}`);
+  if (!res.ok) throw new Error(`BeatSaver answered with an error (${res.status}).`);
+  return Object.values(await res.json()).filter(Boolean).map((map) => ({
+    id: map.id, name: map.name, song: map.metadata.songName.trim(), sub: map.metadata.songSubName.trim(), artist: map.metadata.songAuthorName.trim(),
+    mappers: [map.uploader, ...(map.collaborators ?? [])].map(({ id, name }) => ({ id, name })),
+    uploaded: map.uploaded, curatedAt: map.curatedAt ?? null, cover: map.versions.find((v) => v.state === "Published")?.coverURL ?? null,
+  }));
 }

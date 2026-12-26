@@ -14,6 +14,9 @@ export function hideTip() { tip.hidden = true; }
 function showTip(content, x, y) {
   tip.replaceChildren(...content);
   tip.hidden = false;
+  moveTip(x, y);
+}
+function moveTip(x, y) {
   const { width, height } = tip.getBoundingClientRect();
   const left = x + 14 + width > innerWidth - 8 ? x - width - 14 : x + 14;
   tip.style.left = `${Math.max(8, left)}px`;
@@ -111,10 +114,18 @@ export function chart(points, { kind, color, format, name, integers = true, aver
     };
     restDot();
     points.forEach((p, i) => {
-      if (p.events?.length) svg.append(s("path", { d: `M${x(i)} ${top - 5}l-5 -8h10z`, class: "marker" }));
+      if (!p.events?.length) return;
+      const mark = p.events[0].icon();
+      const size = band >= 9 ? 13 : 8; // icons when there's room, dots of the same color when there isn't
+      if (size === 8) svg.append(s("circle", { cx: x(i), cy: top - 11, r: 3, class: mark.getAttribute("class") }));
+      else {
+        for (const [k, v] of Object.entries({ x: x(i) - size / 2, y: top - 19, width: size, height: size })) mark.setAttribute(k, v);
+        svg.append(mark);
+      }
     });
 
     const select = (i, cx, cy) => {
+      if (i >= 0 && i === selected && cx != null) return moveTip(cx, cy);
       if (selected >= 0) marks[selected]?.classList.remove("on");
       selected = i;
       if (i < 0) { hair.setAttribute("visibility", "hidden"); restDot(); hideTip(); return; }
@@ -123,12 +134,14 @@ export function chart(points, { kind, color, format, name, integers = true, aver
       hair.setAttribute("x1", x(i)); hair.setAttribute("x2", x(i)); hair.setAttribute("visibility", "visible");
       if (dot && p.value != null) { dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(p.value)); }
       const rect = svg.getBoundingClientRect();
+      const maps = p.maps?.();
       showTip([
         h("div", { class: "tip-date" }, p.label),
         h("div", {}, h("strong", {}, p.value == null ? "–" : format(p.value)), ` ${name.toLowerCase()}`),
         p.average != null && h("div", { class: "dim" }, `${format(p.average)} ${averageName}`),
         ...(p.notes ?? []).map((n) => h("div", { class: "dim" }, n)),
-        ...(p.events ?? []).slice(0, 6).map((e) => h("div", { class: "tip-event" }, `${e.icon} ${e.title}`)),
+        maps?.length > 0 && h("div", { class: "tip-maps" }, maps),
+        ...(p.events ?? []).slice(0, 6).map((e) => h("div", { class: "tip-event" }, e.icon(), h("span", {}, e.text()))),
         p.events?.length > 6 && h("div", { class: "dim" }, `and ${p.events.length - 6} more`),
       ].filter(Boolean), cx ?? rect.left + x(i), cy ?? rect.top + height / 2);
     };

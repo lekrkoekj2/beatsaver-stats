@@ -1,21 +1,24 @@
 import { chart, hideTip } from "./chart.js";
 import { REPO, TIME_ZONE } from "./config.js";
 import { h } from "./dom.js";
-import { clearToken, getToken, load, unlock, updateEvents } from "./store.js";
+import { icon } from "./icons.js";
+import { buildShell, setGlow, setLocked, updateShell } from "./shell.js";
+import { clearToken, getToken, load, lookUp, unlock, updateEvents, updatePlans } from "./store.js";
 
 const main = document.getElementById("main");
-const header = document.querySelector("header");
-const lock = document.getElementById("lock");
 
+// The colors are classes in style.css (t-upload, …).
 const TYPES = {
-  upload: { icon: "🎵", label: "Upload", auto: true },
-  award: { icon: "🏆", label: "Award or nomination" },
-  ranking: { icon: "⭐", label: "Ranking" },
-  feature: { icon: "📣", label: "Feature (Map of the Week, …)" },
-  curated: { icon: "✅", label: "Curated", auto: true },
-  update: { icon: "🔧", label: "Map updated", auto: true },
-  other: { icon: "📌", label: "Something else" },
+  upload: { icon: "cloud-upload-alt", label: "Upload", auto: true },
+  pack: { icon: "compact-disc", label: "Pack release" },
+  award: { icon: "trophy", label: "Award or nomination" },
+  ranking: { icon: "star", label: "Ranking" },
+  feature: { icon: "bullhorn", label: "Map of the Week" },
+  curated: { icon: "award", label: "Curated", auto: true },
+  update: { icon: "sync-alt", label: "Map updated", auto: true },
+  other: { icon: "thumbtack", label: "Something else" },
 };
+const typeIcon = (type) => icon((TYPES[type] ?? TYPES.other).icon, `t-${TYPES[type] ? type : "other"}`);
 
 // ---------- Dates and numbers ----------
 const DAY = 864e5;
@@ -34,7 +37,7 @@ const signed = (n) => (n == null ? "–" : n > 0 ? `+${int(n)}` : n < 0 ? `−${
 const percent = (n) => `${(n * 100).toFixed(1)}%`;
 
 // ---------- Data ----------
-let db; // what load() returns, plus: dates, events, trackedDates
+let db; // what load() returns, plus: allEvents, packs, packIds, trackedDates, firstSeen
 let series; // one row per day for the whole profile
 
 // Turns snapshots into rows with the change since the previous snapshot.
@@ -51,54 +54,121 @@ function toRows(snapshots) {
   });
 }
 
+// Maps by others only show up in packs, and are kept apart from my own.
+const mapOf = (id) => db.maps[id] ?? db.packMaps[id];
+const numbersOf = (date, id) => db.daily[date]?.[id] ?? db.packDaily[date]?.[id];
+
+// Whether we saw the map start from zero. Maps by others can join a pack long after they were uploaded.
+function isFresh(id) {
+  const first = db.firstSeen.get(id);
+  if (!first || first === db.trackedDates[0]) return false;
+  return !!db.maps[id] || addDays(localDate(new Date(mapOf(id).uploaded)), 1) >= first;
+}
+// The first day whose gains are known for all these maps (or for my maps in general), null if that's their whole life.
+function trackedSince(ids) {
+  if (!ids) return addDays(db.trackedDates[0], 1);
+  const starts = ids.filter((id) => db.firstSeen.has(id) && !isFresh(id)).map((id) => addDays(db.firstSeen.get(id), 1));
+  return starts.sort().at(-1) ?? null;
+}
+// Says so when the chosen period starts before the votes were tracked per map.
+function trackingNotice(ids, what = "Map-specific tracking") {
+  const since = trackedSince(ids);
+  return since && range().from < since && `${what} ${since > today() ? "starts" : "started"} on ${medium(since)}, so data from before that date is incomplete.`;
+}
+
 function mapRows(id) {
   const snaps = [];
   for (const date of db.trackedDates) {
-    const v = db.daily[date][id];
+    const v = numbersOf(date, id);
     if (!v) continue;
     const [up, down, score, reviews] = v;
-    // A map that appeared after tracking began started from zero.
-    const fresh = snaps.length === 0 && date !== db.trackedDates[0];
-    snaps.push({ date, up, down, score, reviews, fresh });
+    snaps.push({ date, up, down, score, reviews, fresh: snaps.length === 0 && isFresh(id) });
   }
   return toRows(snaps);
+}
+
+// All maps of a pack added up. Before a map was tracked it counts with its first known votes, so the total doesn't jump.
+function packRows(pack) {
+  const all = pack.maps.map((id) => new Map(mapRows(id).map((row) => [row.date, row]))).filter((rows) => rows.size);
+  const last = all.map((rows) => { const first = rows.values().next().value; return first.fresh ? null : first; });
+  return db.trackedDates.map((date) => {
+    const sum = { date, up: 0, down: 0, score: 0, dUp: null, dDown: null, span: 1, partial: date === today() };
+    let count = 0;
+    all.forEach((rows, i) => {
+      const row = rows.get(date);
+      if (row) last[i] = row;
+      if (row?.dUp != null) { sum.dUp += row.dUp; sum.dDown += row.dDown; sum.span = Math.max(sum.span, row.span); }
+      if (last[i]) { sum.up += last[i].up; sum.down += last[i].down; sum.score += last[i].score; count++; }
+    });
+    return count ? { ...sum, score: sum.score / count } : null;
+  }).filter(Boolean);
 }
 
 function prepare(data) {
   db = data;
   db.trackedDates = Object.keys(db.daily).sort();
+  db.firstSeen = new Map();
+  for (const date of db.trackedDates) {
+    for (const id of [...Object.keys(db.daily[date]), ...Object.keys(db.packDaily[date] ?? {})]) if (!db.firstSeen.has(id)) db.firstSeen.set(id, date);
+  }
   series = toRows(Object.keys(db.totals).sort().map((date) => ({ date, ...db.totals[date] })));
+  preparePacks();
   prepareEvents();
+}
+
+// Packs are playlists on BeatSaver, or planned here until they're linked to one. A linked pack goes by the playlist's id.
+const packIdOf = (id) => db.packIds.get(id) ?? id;
+function preparePacks() {
+  db.packs = { ...db.playlists };
+  db.packIds = new Map();
+  for (const plan of db.plans) {
+    const list = db.playlists[plan.playlistId];
+    if (list) {
+      db.packIds.set(plan.id, list.id);
+      db.packs[list.id] = { ...list, plan, maps: list.maps.length ? list.maps : plan.maps };
+    } else {
+      db.packs[plan.id] = { ...plan, plan, planned: true, curatedAt: null, cover: plan.maps.map((id) => mapOf(id)?.cover).find(Boolean) ?? null };
+    }
+  }
 }
 
 function prepareEvents() {
   const automatic = Object.values(db.maps).flatMap((map) => [
-    { type: "upload", date: localDate(new Date(map.uploaded)), mapId: map.id, title: map.name },
-    map.curatedAt && { type: "curated", date: localDate(new Date(map.curatedAt)), mapId: map.id, title: `Curated: ${map.name}` },
+    { type: "upload", date: localDate(new Date(map.uploaded)), mapId: map.id, label: "Uploaded" },
+    map.curatedAt && { type: "curated", date: localDate(new Date(map.curatedAt)), mapId: map.id, label: "Curated" },
   ]).filter(Boolean);
-  const changes = db.autoEvents.map((e) => ({ ...e, title: `${e.title}: ${db.maps[e.mapId]?.name ?? e.mapId}` }));
-  db.allEvents = [...automatic, ...changes, ...db.events.map((e) => ({ ...e, manual: true }))]
-    .map((e) => ({ ...e, icon: (TYPES[e.type] ?? TYPES.other).icon }))
+  const changes = db.autoEvents.map(({ title, ...e }) => ({ ...e, label: title }));
+  db.allEvents = [...automatic, ...changes, 
+    ...db.events.map((e) => ({ ...e, ...(e.packId && { packId: packIdOf(e.packId) }), manual: true, label: e.title ? undefined : TYPES[e.type]?.label }))]
     .sort((a, b) => b.date.localeCompare(a.date));
 }
 
-// Change per map between the last snapshot before `from` and the last one up to `to`.
-function mapGains(from, to) {
+// A playlist is a pack when BeatSaver curated it, when it has a release date, or when it was planned here.
+const releaseOf = (pack) => db.allEvents.find((e) => e.type === "pack" && e.packId === pack.id);
+const packDate = (pack) => releaseOf(pack)?.date ?? localDate(new Date(pack.curatedAt ?? pack.created));
+const releasedOn = (release) => `${release.date > today() ? "Releases" : "Released"} on ${medium(release.date)}`;
+const allPacks = () => Object.values(db.packs).filter((p) => p.curatedAt || p.plan || releaseOf(p)).sort((a, b) => packDate(b).localeCompare(packDate(a)));
+
+// Change per map between the last snapshot before `from` and the last one up to `to`. Without ids: all of my maps.
+function mapGains(from, to, ids) {
   const dates = db.trackedDates;
   const end = dates.findLast((d) => d <= to);
   const start = dates.findLast((d) => d < from);
   if (!end || end < from) return null;
   const base = start ?? dates[0];
   const gains = new Map();
-  for (const [id, now] of Object.entries(db.daily[end])) {
-    const before = db.daily[base][id] ?? [0, 0];
+  for (const id of ids ?? Object.keys(db.daily[end])) {
+    const now = numbersOf(end, id);
+    if (!now) continue;
+    const before = numbersOf(base, id) ?? (isFresh(id) ? [0, 0] : numbersOf(db.firstSeen.get(id), id));
     gains.set(id, { up: now[0] - before[0], down: now[1] - before[1] });
   }
   // Without a snapshot before the period, the numbers only cover part of it.
-  return { gains, base, end, whole: !!start };
+  const since = trackedSince(ids);
+  return { gains, base, end, whole: !!start && (!ids || !since || from >= since) };
 }
 
-const latestOf = (id) => db.trackedDates.findLast((d) => db.daily[d][id]);
+const latestOf = (id) => db.trackedDates.findLast((d) => numbersOf(d, id));
 
 // ---------- Range and grouping, shared by all pages ----------
 const view = {
@@ -109,10 +179,29 @@ const view = {
   to: null,
 };
 
+// The periods to pick from: the last so many days, and calendar months and years.
+function periods() {
+  const now = today(), first = series[0]?.date ?? now;
+  const month = `${now.slice(0, 7)}-01`, lastMonth = `${addDays(month, -1).slice(0, 7)}-01`;
+  const year = Number(now.slice(0, 4));
+  const name = (date) => fmtDate(date, { month: "long" });
+  const rolling = (days, label) => ({ label, from: addDays(now, 1 - days), to: now });
+  return {
+    7: rolling(7, "7 days"),
+    30: rolling(30, "30 days"),
+    90: rolling(90, "90 days"),
+    365: rolling(365, "1 year"),
+    all: { label: "All time", from: first, to: now },
+    month: { label: name(month), from: month, to: now },
+    lastmonth: { label: name(lastMonth), from: lastMonth, to: addDays(month, -1) },
+    year: { label: String(year), from: `${year}-01-01`, to: now },
+    lastyear: { label: String(year - 1), from: `${year - 1}-01-01`, to: `${year - 1}-12-31` },
+  };
+}
 function range() {
-  const last = today(), first = series[0]?.date ?? last;
-  if (view.preset === "custom") return { from: view.from ?? first, to: view.to ?? last };
-  return { from: view.preset === "all" ? first : addDays(last, 1 - Number(view.preset)), to: last };
+  const all = periods();
+  if (view.preset === "custom") return { label: "Custom", from: view.from ?? all.all.from, to: view.to ?? all.all.to };
+  return all[view.preset] ?? all[90];
 }
 const grouping = () => {
   if (view.group !== "auto") return view.group;
@@ -120,35 +209,45 @@ const grouping = () => {
   return daysBetween(from, to) > 100 ? "week" : "day";
 };
 
+let keepMenuOpen = false; // when changing "Per", so you can see what it does
 function filters() {
-  const { from, to } = range();
-  const preset = (value, label) => h("button", {
-    "aria-pressed": String(view.preset === value),
+  const { label, from, to } = range();
+  const all = periods();
+  const preset = (key) => h("button", {
+    type: "button", "aria-pressed": String(view.preset === key),
     onclick: () => {
-      Object.assign(view, { preset: value, group: localStorage.getItem("group") ?? "auto" }); // also undoes zooming in
-      localStorage.setItem("range", value);
+      Object.assign(view, { preset: key, group: localStorage.getItem("group") ?? "auto" }); // also undoes zooming in
+      localStorage.setItem("range", key);
       render();
     },
-  }, label);
-  const dateInput = (key, value) => h("input", {
-    type: "date", value, min: series[0]?.date, max: today(), "aria-label": key === "from" ? "From" : "To",
-    onchange: (e) => {
-      if (!e.target.value) return;
-      Object.assign(view, { from, to }, { [key]: e.target.value, preset: "custom" });
-      if (view.from > view.to) [view.from, view.to] = [view.to, view.from];
-      render();
-    },
-  });
-  return h("div", { class: "filters" },
-    h("div", { class: "segments", role: "group", "aria-label": "Period" },
-      preset("30", "30 days"), preset("90", "90 days"), preset("365", "1 year"), preset("all", "All")),
-    h("span", { class: "dates" }, dateInput("from", from), "to", dateInput("to", to)),
-    h("label", {}, "Per ", h("select", {
-      value: view.group,
-      onchange: (e) => { view.group = e.target.value; localStorage.setItem("group", view.group); render(); },
-    }, h("option", { value: "auto" }, `auto (${grouping()})`), h("option", { value: "day" }, "day"),
-      h("option", { value: "week" }, "week"), h("option", { value: "month" }, "month"))),
-    h("details", { class: "menu" }, h("summary", {}, "Event markers"),
+  }, all[key].label);
+  const input = (name, value) => h("input", { type: "date", required: true, value, min: series[0]?.date, max: today(), "aria-label": name });
+  const inputs = [input("From", from), input("To", to)];
+  const per = (value, text) => h("button", {
+    type: "button", "aria-pressed": String(view.group === value),
+    onclick: () => { view.group = value; localStorage.setItem("group", value); keepMenuOpen = true; render(); },
+  }, text);
+  const menu = h("details", { class: "menu", open: keepMenuOpen },
+    h("summary", {}, icon("calendar-alt"), label, icon("chevron-down")),
+    h("div", { class: "period" },
+      h("div", { class: "presets", role: "group", "aria-label": "Period" },
+        h("div", {}, ["7", "30", "90", "365", "all"].map(preset)),
+        h("div", {}, ["month", "lastmonth", "year", "lastyear"].map(preset))),
+      h("h3", {}, "Custom"),
+      h("form", { class: "custom", onsubmit: (e) => {
+        e.preventDefault();
+        const [a, b] = inputs.map((i) => i.value).sort();
+        Object.assign(view, { preset: "custom", from: a, to: b });
+        render();
+      } }, inputs[0], "to", inputs[1], h("button", { class: view.preset === "custom" && "primary" }, "Apply")),
+      h("h3", {}, "Show per"),
+      h("div", { class: "segments", role: "group", "aria-label": "Show per" },
+        per("auto", "Auto"), per("day", "Day"), per("week", "Week"), per("month", "Month"))));
+  keepMenuOpen = false;
+  return h("div", { class: "filters sticky" },
+    h("strong", { class: "range" }, from === to ? medium(from) : `${from.slice(0, 4) === to.slice(0, 4) ? short(from) : medium(from)} – ${medium(to)}`),
+    menu,
+    h("details", { class: "menu" }, h("summary", {}, icon("filter"), "Event markers", icon("chevron-down")),
       h("div", {}, Object.entries(TYPES).map(([type, t]) => h("label", {}, h("input", {
         type: "checkbox", checked: !view.hidden.has(type),
         onchange: (e) => {
@@ -156,8 +255,15 @@ function filters() {
           localStorage.setItem("hiddenEvents", JSON.stringify([...view.hidden]));
           drawCharts?.();
         },
-      }), ` ${t.icon} ${t.label}`)))));
+      }), typeIcon(type), t.label)))));
 }
+// Menus close when you click elsewhere or press Escape.
+document.addEventListener("click", (e) => {
+  for (const menu of document.querySelectorAll("details.menu[open]")) if (e.target.isConnected && !menu.contains(e.target)) menu.open = false;
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") for (const menu of document.querySelectorAll("details.menu[open]")) { e.preventDefault(); menu.open = false; menu.firstChild.focus(); }
+});
 
 let drawCharts; // redraws the charts on the page without touching the filters
 
@@ -172,9 +278,9 @@ function groupEnd(start, group) {
   return addDays(groupStart(addDays(start, 31), "month"), -1);
 }
 
-function grouped(rows, mapId) {
+function grouped(rows, about) {
   const { from, to } = range(), group = grouping();
-  const events = db.allEvents.filter((e) => !view.hidden.has(e.type) && (!mapId || e.mapId === mapId));
+  const events = db.allEvents.filter((e) => !view.hidden.has(e.type) && (!about || about.isAbout(e)));
   const groups = new Map();
   rows.forEach((row, i) => {
     if (row.date < from || row.date > to) return;
@@ -195,10 +301,13 @@ function grouped(rows, mapId) {
     const end = groupEnd(g.start, group);
     return {
       ...g,
+      end,
       label: group === "day" ? long(g.start) : group === "week" ? `${short(g.start)} – ${medium(end)}`
         : fmtDate(g.start, { month: "long", year: "numeric" }),
-      short: group === "month" || view.preset === "all" ? fmtDate(g.start, { month: "short", year: "2-digit" }) : short(g.start),
-      events: events.filter((e) => e.date >= g.start && e.date <= end),
+      short: group === "month" || daysBetween(from, to) > 400 ? fmtDate(g.start, { month: "short", year: "2-digit" }) : short(g.start),
+      events: events.filter((e) => e.date >= g.start && e.date <= end).map((e) => ({
+        text: () => (!e.label ? [e.title] : about?.id !== (e.mapId ?? e.packId) && subjectOf(e) ? subjectName(e) : [e.label]), icon: () => typeIcon(e.type),
+      })),
       onClick: group === "day" ? () => { location.hash = `#/day/${g.start}`; } : () => {
         Object.assign(view, { preset: "custom", group: "day", from: g.start, to: end < today() ? end : today() });
         render();
@@ -207,35 +316,43 @@ function grouped(rows, mapId) {
   });
 }
 
-function chartCards(rows, mapId) {
+// about: which map or pack the rows belong to, or nothing for the whole profile:
+// { id, ids (its maps), isAbout (which events belong to it), notice }
+function chartCards(rows, about) {
   const box = h("div", { class: "charts" });
   const draw = () => {
-    const data = grouped(rows, mapId), per = grouping();
+    const data = grouped(rows, about), per = grouping();
     const pick = (key, extra) => data.map((d) => ({ ...d, average: undefined, value: d[key], ...extra?.(d) }));
-    const card = (title, hint, content, wide) => h("section", { class: wide ? "card wide" : "card" },
-      h("h2", {}, title), hint && h("p", { class: "hint" }, hint), content);
+    const card = (title, hints, content, wide) => h("section", { class: wide ? "card wide" : "card" },
+      h("h2", {}, title), [hints].flat().filter(Boolean).map((hint) => h("p", { class: "hint" }, hint)), content);
+    const notice = about ? about.notice : trackingNotice();
+    // Which maps the votes of a bar came from. Made when it's hovered; on a map's own page there's nothing to split up.
+    const breakdown = (d, key) => (about?.ids.length === 1 ? undefined : () => {
+      const result = mapGains(d.start, d.end, about?.ids);
+      if (!result || (!result.whole && result.base === result.end)) return null;
+      const list = [...result.gains].map(([id, g]) => ({ map: mapOf(id), n: g[key] })).filter((x) => x.map && x.n)
+        .sort((x, y) => Math.abs(y.n) - Math.abs(x.n));
+      const rest = list.slice(8);
+      return [
+        ...list.slice(0, 8).map(({ map, n }) => h("div", { class: "tip-map" }, cover(map, 24), h("span", {}, mapName(map)), h("b", {}, signed(n)))),
+        rest.length > 0 && h("div", { class: "tip-map dim" }, h("span", {}, `and ${rest.length} more`), h("b", {}, signed(rest.reduce((n, x) => n + x.n, 0)))),
+        !result.whole && h("div", { class: "dim" }, `Per map only since ${medium(trackedSince(about?.ids))}`),
+      ].filter(Boolean);
+    });
     const hasAverage = data.some((d) => d.average != null);
     box.replaceChildren(
       card(`Upvotes gained per ${per}`,
-        `${per === "day" ? "Click a day to see what happened" : `Click a ${per} to zoom in`}. ▼ marks events.${hasAverage ? " The dashed line is the 7-day average." : ""}`,
-        chart(pick("dUp", (d) => ({ average: d.average })), {
-          kind: "bar", color: "--up", format: hasAverage ? one : int, name: "Upvotes gained", averageName: hasAverage && "7-day average",
+        notice,
+        chart(pick("dUp", (d) => ({ average: d.average, maps: breakdown(d, "up") })), {
+          kind: "bar", color: "--up", format: hasAverage ? one : int, name: "Upvotes gained", averageName: hasAverage && "average over the last 7 days",
         }), true),
-      card("Total upvotes", null, chart(pick("up"), { kind: "line", color: "--up", format: int, name: "Upvotes in total" })),
-      card(mapId ? "Rating" : "Average rating", null,
+      card(`Downvotes gained per ${per}`, notice, chart(pick("dDown", (d) => ({ maps: breakdown(d, "down") })), {
+        kind: "bar", color: "--down", format: int, name: "Downvotes gained",
+      })),
+      card(about?.ids.length === 1 ? "Rating" : "Average rating", null,
         chart(pick("score"), { kind: "line", color: "--score", format: percent, name: "Rating", integers: false })),
-      card(`Downvotes gained per ${per}`, null, chart(pick("dDown"), { kind: "bar", color: "--down", format: int, name: "Downvotes gained" })),
+      card("Total upvotes", null, chart(pick("up"), { kind: "line", color: "--up", format: int, name: "Upvotes in total" })),
       card("Total downvotes", null, chart(pick("down"), { kind: "line", color: "--down", format: int, name: "Downvotes in total" })),
-      h("details", { class: "card wide" }, h("summary", {}, "Show these numbers as a table"),
-        table([
-          { name: "Period", value: (d) => d.start, cell: (d) => d.label },
-          { name: "Upvotes gained", value: (d) => d.dUp, cell: (d) => signed(d.dUp), num: true },
-          { name: "Downvotes gained", value: (d) => d.dDown, cell: (d) => signed(d.dDown), num: true },
-          { name: "Upvotes", value: (d) => d.up, cell: (d) => int(d.up), num: true },
-          { name: "Downvotes", value: (d) => d.down, cell: (d) => int(d.down), num: true },
-          { name: "Rating", value: (d) => d.score, cell: (d) => percent(d.score), num: true },
-          { name: "Events", value: (d) => d.events.length, cell: (d) => d.events.map((e) => `${e.icon} ${e.title}`).join(", ") },
-        ], data, { sort: 0 })),
     );
   };
   drawCharts = draw;
@@ -244,8 +361,10 @@ function chartCards(rows, mapId) {
 }
 
 // ---------- Building blocks ----------
-const tile = (label, value, detail) =>
-  h("div", { class: "tile" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), detail && h("div", { class: "detail" }, detail));
+const votes = (up, down) => h("span", { class: "votes" },
+  h("span", { class: "up" }, icon("arrow-up"), int(up)), h("span", { class: "down" }, icon("arrow-down"), int(down)));
+const tile = (label, value, detail, color) =>
+  h("div", { class: `tile ${color ?? ""}` }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), detail && h("div", { class: "detail" }, detail));
 
 // columns: [{ name, value (sorting), cell (display), num }]
 function table(columns, rows, { sort = 0, descending = true } = {}) {
@@ -277,39 +396,193 @@ function table(columns, rows, { sort = 0, descending = true } = {}) {
 const cover = (map, size = 40) => map.cover
   ? h("img", { src: map.cover, alt: "", width: size, height: size, loading: "lazy", class: "cover" })
   : h("span", { class: "cover" });
-const mapLink = (map) => h("a", { class: "maplink", href: `#/map/${map.id}` }, cover(map),
-  h("span", {}, h("span", { class: "song" }, map.song), h("span", { class: "dim" }, map.artist)));
+// Maps are called "Artist - Song", with the song's subtitle in italics.
+const songName = (map) => [map.song, map.sub && [" ", h("em", {}, map.sub)]].flat();
+const mapName = (map) => [map.artist && `${map.artist} - `, ...songName(map)];
+const plainName = (map) => [map.artist && `${map.artist} -`, map.song, map.sub].filter(Boolean).join(" ");
+const mapLink = (map) => h("a", { class: "maplink", href: `#/map/${map.id}`, title: map.name }, cover(map),
+  h("span", {}, h("span", { class: "song" }, songName(map)), h("span", { class: "dim" }, map.artist)));
 
-function eventItem(event, { withDate = true } = {}) {
-  const map = db.maps[event.mapId];
+// Events noticed automatically show just the map, as the icon says what happened. On the map's own page it's the other way around.
+const packLink = (pack) => h("a", { class: "maplink", href: `#/pack/${pack.id}` }, cover(pack),
+  h("span", {}, h("span", { class: "song" }, pack.name), h("span", { class: "dim" }, "Pack")));
+// The map or pack an event is about.
+const subjectOf = (e) => mapOf(e.mapId) ?? db.packs[e.packId];
+const subjectName = (e) => (mapOf(e.mapId) ? mapName(mapOf(e.mapId)) : [db.packs[e.packId].name]);
+
+function eventItem(event, { withDate = true, onPageOf } = {}) {
+  const subject = subjectOf(event);
+  const isMap = !!mapOf(event.mapId);
+  const linked = subject && subject.id !== onPageOf;
   return h("li", {},
-    h("span", { class: "icon", title: (TYPES[event.type] ?? TYPES.other).label }, event.icon),
+    h("span", { class: "event-icon", title: event.label ?? (TYPES[event.type] ?? TYPES.other).label }, typeIcon(event.type)),
     h("div", { class: "grow" },
-      map ? h("a", { href: `#/map/${map.id}` }, event.title) : h("span", {}, event.title),
+      event.label ? (linked ? (isMap ? mapLink : packLink)(subject) : event.label)
+        : linked ? h("a", { class: "maplink", href: `#/${isMap ? "map" : "pack"}/${subject.id}`, title: subject.name }, cover(subject),
+          h("span", {}, h("span", { class: "song" }, event.title), h("span", { class: "dim" }, subjectName(event))))
+        : event.title,
       event.note && h("div", { class: "dim" }, event.note)),
     withDate && h("a", { class: "dim date", href: `#/day/${event.date}` }, medium(event.date)),
-    event.manual && getToken() && h("button", { class: "quiet", onclick: () => editEvent(event) }, "Edit"));
+    event.manual && getToken() && h("button", { class: "quiet", onclick: () => editEvent(event) }, icon("pen"), "Edit"));
 }
 
-function editEvent(event, date = today()) {
-  const isNew = !event;
-  const e = event ?? { date, type: "award", title: "", mapId: null, note: "" };
-  const field = (label, input) => h("label", { class: "field" }, label, input);
-  const maps = Object.values(db.maps).sort((a, b) => b.uploaded.localeCompare(a.uploaded));
-  const inputs = {
-    title: h("input", { required: true, value: e.title, maxlength: 200, placeholder: "For example: Beasties nominees announced" }),
-    date: h("input", { type: "date", required: true, value: e.date }),
-    type: h("select", { value: e.type }, Object.entries(TYPES).filter(([, t]) => !t.auto).map(([k, t]) => h("option", { value: k }, `${t.icon} ${t.label}`))),
-    mapId: h("select", { value: e.mapId ?? "" }, h("option", { value: "" }, "No specific map"), maps.map((m) => h("option", { value: m.id }, `${m.artist} – ${m.song}`))),
-    note: h("textarea", { rows: 3, value: e.note ?? "" }),
+// A dropdown in the style of the other menus. options: [{ value, text, type (for its icon) }]
+function dropdown(label, options, value, onchange) {
+  const button = h("summary", {});
+  const show = () => {
+    const now = options.find((o) => o.value === value) ?? options[0];
+    button.replaceChildren(...[now.type && typeIcon(now.type), h("span", {}, now.text), icon("chevron-down")].filter(Boolean));
+    button.setAttribute("aria-label", `${label}: ${now.text}`);
+    options.forEach((o, i) => buttons[i].setAttribute("aria-pressed", String(o === now)));
   };
+  const buttons = options.map((o) => h("button", {
+    type: "button", onclick: () => { value = o.value; menu.open = false; show(); button.focus(); onchange?.(value); },
+  }, o.type && typeIcon(o.type), o.text));
+  const menu = h("details", { class: "menu select" }, button, h("div", { class: "sorts", role: "group", "aria-label": label }, buttons));
+  show();
+  return menu;
+}
+
+// A field to type in, with the matching options below it. options: [{ value, text, search, content }]
+let pickers = 0;
+// With `adds`, every choice is passed on and the field is emptied for the next one. `ontext` gets pasted text first, and says if it used it.
+function picker(label, options, value, onchange, placeholder, { adds = false, ontext } = {}) {
+  const all = () => (typeof options === "function" ? options() : options);
+  const id = `picker-${++pickers}`;
+  const plain = (text) => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  let shown = [], active = -1;
+  const textOf = () => (adds ? "" : all().find((o) => o.value === value)?.text ?? "");
+  const list = h("div", { class: "options", id, role: "listbox", "aria-label": label, hidden: true, onpointerdown: (e) => e.preventDefault() }); // keeps the focus in the field
+  const mark = (i) => {
+    list.children[active]?.removeAttribute("aria-selected");
+    active = i;
+    const el = shown.length ? list.children[i] : null;
+    el?.setAttribute("aria-selected", "true");
+    el?.scrollIntoView({ block: "nearest" });
+    if (el) input.setAttribute("aria-activedescendant", el.id); else input.removeAttribute("aria-activedescendant");
+  };
+  const open = (query) => {
+    const words = plain(query).split(/\s+/).filter(Boolean);
+    shown = all().filter((o) => words.every((w) => plain(o.search).includes(w)));
+    list.replaceChildren(...(shown.length ? shown.map((o, i) => h("div", { class: "option", role: "option", id: `${id}-${i}`, onclick: () => choose(o) }, o.content()))
+      : [h("p", { class: "dim" }, "Nothing found.")]));
+    list.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    active = -1;
+    mark(words.length ? 0 : shown.findIndex((o) => o.value === value));
+  };
+  const close = () => { list.hidden = true; input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant"); input.value = textOf(); };
+  const set = (next) => { if (adds) { if (next != null) onchange(next); } else if (next !== value) { value = next; onchange(value); } };
+  const choose = (o) => { set(o.value); close(); };
+  const input = h("input", {
+    type: "text", role: "combobox", "aria-label": label, "aria-expanded": "false", "aria-controls": id, "aria-autocomplete": "list", autocomplete: "off", placeholder, value: textOf(),
+    onfocus: () => { input.select(); open(""); },
+    onclick: () => { if (list.hidden) open(""); },
+    oninput: () => open(input.value),
+    onpaste: (e) => { if (ontext?.(e.clipboardData.getData("text"))) { e.preventDefault(); close(); } },
+    onblur: () => { if (!input.value.trim()) set(null); close(); },
+    onkeydown: (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (list.hidden) open("");
+        else if (shown.length) mark(e.key === "ArrowDown" ? Math.min(shown.length - 1, active + 1) : Math.max(0, active - 1));
+      } else if (e.key === "Enter" && !list.hidden) {
+        e.preventDefault();
+        if (ontext?.(input.value)) close();
+        else if (shown[active]) choose(shown[active]);
+      } else if (e.key === "Escape" && !list.hidden) {
+        e.preventDefault(); // so the popup itself stays open
+        close();
+      }
+    },
+  });
+  return h("div", { class: "picker" }, icon("search"), input, list);
+}
+
+const mapOption = (m) => ({
+  value: `map ${m.id}`, text: plainName(m), search: `${plainName(m)} ${m.name}`,
+  content: () => [cover(m, 32), h("span", {}, mapName(m)), h("span", { class: "dim" }, medium(localDate(new Date(m.uploaded))))],
+});
+const packOption = (p) => ({
+  value: `pack ${p.id}`, text: p.name, search: `${p.name} pack`, content: () => [cover(p, 32), h("span", {}, p.name), h("span", { class: "dim" }, p.planned ? "Planned pack" : "Pack")],
+});
+
+// `event` is an event to edit, or just the fields to start a new one with.
+function editEvent(event = {}) {
+  const isNew = !event.id;
+  const e = { date: today(), type: "award", title: "", mapId: null, packId: null, note: "", ...event };
+  const mapOptions = Object.values(db.maps).sort((a, b) => b.uploaded.localeCompare(a.uploaded)).map(mapOption);
+  // For a release: only playlists that don't have one yet, besides the one being edited.
+  const unreleased = Object.values(db.packs).filter((p) => [undefined, e.id].includes(releaseOf(p)?.id)).sort((a, b) => b.created.localeCompare(a.created));
+  const none = { value: null, text: "", search: "", content: () => h("span", { class: "dim" }, "No specific map or pack") };
+  const pick = (value) => {
+    const [kind, id] = value?.split(" ") ?? [];
+    e.mapId = kind === "map" ? id : null;
+    e.packId = kind === "pack" ? id : null;
+  };
+
+  const title = h("input", { value: e.title, maxlength: 200, placeholder: "For example: Beasties nominees announced" });
+  const date = h("input", { type: "date", required: true, value: e.date });
+  const note = h("textarea", { rows: 3, value: e.note ?? "" });
+  const titleField = field("Event title", title), dateLabel = h("span", {});
+  const subject = h("div", { class: "field" });
+  // A pack release is about a pack and needs no title.
+  const update = () => {
+    const isRelease = e.type === "pack";
+    if (isRelease) {
+      e.mapId = null;
+      if (!unreleased.some((p) => p.id === e.packId)) e.packId = null;
+    }
+    titleField.hidden = isRelease;
+    title.required = !isRelease;
+    dateLabel.textContent = isRelease ? "Release date" : "Date";
+    const label = isRelease ? "Pack" : "Map or pack";
+    const value = e.mapId ? `map ${e.mapId}` : e.packId ? `pack ${e.packId}` : null;
+    subject.replaceChildren(h("span", {}, label), isRelease
+      ? picker(label, unreleased.map(packOption), value, pick, "Search packs without a release date")
+      : picker(label, [none, ...allPacks().map(packOption), ...mapOptions], value, pick, "Search by name or artist, or leave empty"));
+  };
+  const types = Object.entries(TYPES).filter(([, t]) => !t.auto).map(([type, t]) => ({ value: type, text: t.label, type }));
+  const typeMenu = dropdown("Event type", types, e.type, (type) => { e.type = type; update(); });
+  update();
+
+  popup(isNew ? "Add event" : "Edit event", [
+    group("Event type", typeMenu), subject, titleField, h("label", { class: "field" }, dateLabel, date), field("Note", note),
+  ], {
+    save: async () => {
+      const isRelease = e.type === "pack";
+      const next = {
+        id: e.id ?? crypto.randomUUID(), date: date.value, type: e.type, mapId: e.mapId, ...(e.packId && { packId: e.packId }),
+        title: isRelease ? "" : title.value.trim(), note: note.value.trim(),
+      };
+      if (isRelease && !next.packId) throw new Error("Pick a pack first.");
+      db.events = await updateEvents((all) => {
+        const others = all.filter((x) => x.id !== next.id);
+        if (isRelease && others.some((x) => x.type === "pack" && packIdOf(x.packId) === next.packId)) throw new Error("This pack already has a release date. Edit that event instead.");
+        return [...others, next];
+      }, isNew ? "Add event" : "Edit event");
+    },
+    remove: isNew ? null : {
+      question: `Delete "${event.title || event.label || "this event"}"?`,
+      run: async () => { db.events = await updateEvents((all) => all.filter((x) => x.id !== e.id), "Delete event"); },
+    },
+  });
+  if (isNew) typeMenu.firstChild.focus();
+}
+
+const field = (label, input) => h("label", { class: "field" }, label, input);
+// Not a <label>: that would pass clicks on to whatever is in it.
+const group = (label, ...content) => h("div", { class: "field" }, h("span", {}, label), content);
+
+// A dialog with a form. `save` and `remove.run` store the changes, or throw an error to show.
+function popup(title, fields, { save, remove }) {
   const error = h("p", { class: "error", role: "alert" });
-  let buttons = [];
-  const save = async (change, message) => {
+  const run = async (action) => {
     buttons.forEach((b) => { b.disabled = true; });
     error.textContent = "";
     try {
-      db.events = await updateEvents(change, message);
+      await action();
+      preparePacks();
       prepareEvents();
       dialog.close();
       render();
@@ -318,29 +591,101 @@ function editEvent(event, date = today()) {
       buttons.forEach((b) => { b.disabled = false; });
     }
   };
-  buttons.push(
-    !isNew && h("button", {
-      type: "button", class: "danger",
-      onclick: () => confirm(`Delete "${e.title}"?`) && save((all) => all.filter((x) => x.id !== e.id), "Delete event"),
-    }, "Delete"),
+  const buttons = [
+    remove && h("button", { type: "button", class: "danger", onclick: () => confirm(remove.question) && run(remove.run) }, "Delete"),
     h("button", { type: "button", onclick: () => dialog.close() }, "Cancel"),
     h("button", { type: "submit", class: "primary" }, "Save"),
-  );
-  buttons = buttons.filter(Boolean);
-  const dialog = h("dialog", { onclose: () => dialog.remove() }, h("form", {
-    onsubmit: (ev) => {
-      ev.preventDefault();
-      const next = {
-        id: e.id ?? crypto.randomUUID(), date: inputs.date.value, type: inputs.type.value,
-        mapId: inputs.mapId.value || null, title: inputs.title.value.trim(), note: inputs.note.value.trim(),
-      };
-      save((all) => [...all.filter((x) => x.id !== next.id), next], isNew ? "Add event" : "Edit event");
-    },
-  }, h("h2", {}, isNew ? "Add event" : "Edit event"),
-    field("What happened", inputs.title), field("Date", inputs.date), field("Kind", inputs.type),
-    field("Map", inputs.mapId), field("Note", inputs.note), error, h("div", { class: "actions" }, buttons)));
+  ].filter(Boolean);
+  const dialog = h("dialog", { onclose: () => dialog.remove() }, h("form", { onsubmit: (e) => { e.preventDefault(); run(save); } },
+    h("h2", {}, title), fields.filter(Boolean), error, h("div", { class: "actions" }, buttons)));
   document.body.append(dialog);
   dialog.showModal();
+}
+
+// Map ids in a pasted text: BeatSaver links and "!bsr" codes.
+const mapIdsIn = (text) => [...text.matchAll(/(?:beatsaver\.com\/(?:maps|beatmap)\/|!bsr\s+)([0-9a-f]+)/gi)].map((m) => m[1].toLowerCase());
+
+const playlistUrl = (id) => `https://beatsaver.com/playlists/${id}`;
+
+// Plans a pack before its playlist is public, or changes that plan.
+function editPlan(plan) {
+  const isNew = !plan;
+  const id = plan?.id ?? `planned-${crypto.randomUUID()}`;
+  let maps = [...(plan?.maps ?? [])];
+  const name = h("input", { required: true, value: plan?.name ?? "", maxlength: 100 });
+  const release = h("input", { type: "date" });
+  const playlist = h("input", { value: plan?.playlistId ? playlistUrl(plan.playlistId) : "", placeholder: "https://beatsaver.com/playlists/…", autocomplete: "off" });
+
+  const status = h("span", { class: "dim", role: "status" });
+  const list = h("ul", { class: "list plan-maps" });
+  const draw = () => {
+    list.hidden = !maps.length;
+    list.replaceChildren(...maps.map((mapId) => {
+      const map = mapOf(mapId);
+      return h("li", {}, map ? cover(map, 32) : h("span", { class: "cover" }), h("span", { class: "grow" }, map ? mapName(map) : mapId),
+        h("button", { type: "button", class: "quiet", "aria-label": `Remove ${map ? plainName(map) : mapId}`, onclick: () => { maps = maps.filter((x) => x !== mapId); draw(); } }, icon("times")));
+    }));
+  };
+  const add = async (ids) => {
+    ids = [...new Set(ids)].filter((x) => !maps.includes(x));
+    status.textContent = "";
+    const unknown = ids.filter((x) => !mapOf(x));
+    if (unknown.length) {
+      status.textContent = "Looking up on BeatSaver…";
+      try {
+        for (const map of await lookUp(unknown)) db.packMaps[map.id] = map;
+        status.textContent = "";
+      } catch (err) {
+        status.textContent = `Couldn't look that up. ${err.message}`;
+        return;
+      }
+      const missing = unknown.filter((x) => !mapOf(x));
+      if (missing.length) status.textContent = `Not found on BeatSaver: ${missing.join(", ")}. Only published maps can be added.`;
+    }
+    maps.push(...ids.filter((x) => mapOf(x) && !maps.includes(x)));
+    draw();
+    list.lastChild?.scrollIntoView({ block: "nearest" });
+  };
+  const search = picker("Maps", () => [...Object.values(db.maps), ...Object.values(db.packMaps)].filter((m) => !maps.includes(m.id))
+    .sort((a, b) => b.uploaded.localeCompare(a.uploaded)).map((m) => ({ ...mapOption(m), value: m.id })),
+  null, (mapId) => add([mapId]), "Search, or paste BeatSaver links", {
+    adds: true, ontext: (text) => { const ids = mapIdsIn(text); if (ids.length) add(ids); return ids.length > 0; },
+  });
+  draw();
+
+  popup(isNew ? "Plan a pack" : "Edit planned pack", [
+    field("Name", name),
+    group("Maps", search, status, list),
+    isNew && field("Release date (optional)", release),
+    h("label", { class: "field" }, "BeatSaver playlist link (optional)", playlist,
+      h("span", { class: "dim" }, "This can be your private playlist. Once it's public, the pack switches to it by itself: its name, cover and maps are used from then on, and the history stays.")),
+  ], {
+    save: async () => {
+      const link = playlist.value.trim();
+      const playlistId = link.match(/^(?:\S*\/playlists\/)?(\d+)(?:[/?#]\S*)?$/)?.[1] ?? null;
+      if (link && !playlistId) throw new Error("That doesn't look like a BeatSaver playlist link.");
+      if (playlistId && db.plans.some((x) => x.id !== id && x.playlistId === playlistId)) throw new Error("Another planned pack already uses this playlist.");
+      const next = { id, name: name.value.trim(), maps, playlistId, created: plan?.created ?? new Date().toISOString() };
+      db.plans = await updatePlans((all) => (all.some((x) => x.id === id) ? all.map((x) => (x.id === id ? next : x)) : [...all, next]), isNew ? "Plan pack" : "Edit planned pack");
+      if (release.value) {
+        db.events = await updateEvents((all) => [...all.filter((x) => !(x.type === "pack" && x.packId === id)),
+          { id: crypto.randomUUID(), date: release.value, type: "pack", mapId: null, packId: id, title: "", note: "" }], "Add event");
+      }
+      location.hash = `#/pack/${db.playlists[playlistId] ? playlistId : id}`;
+    },
+    remove: isNew ? null : {
+      question: db.playlists[plan.playlistId] ? `Delete the plan for "${plan.name}"? The playlist itself stays.` : `Delete "${plan.name}" and its events?`,
+      run: async () => {
+        const linked = db.playlists[plan.playlistId];
+        // Events move to the playlist if there is one.
+        if (db.events.some((x) => x.packId === id)) {
+          db.events = await updateEvents((all) => (linked ? all.map((x) => (x.packId === id ? { ...x, packId: linked.id } : x)) : all.filter((x) => x.packId !== id)), "Delete planned pack");
+        }
+        db.plans = await updatePlans((all) => all.filter((x) => x.id !== id), "Delete planned pack");
+        location.hash = "#/packs";
+      },
+    },
+  });
 }
 
 // ---------- Pages ----------
@@ -363,16 +708,16 @@ function overview() {
 
   return [
     h("div", { class: "tiles" },
-      tile("Upvotes", int(now.up), now.partial ? `${signed(now.dUp)} today so far` : `${signed(now.dUp)} on ${short(now.date)}`),
-      tile("Downvotes", int(now.down), now.partial ? `${signed(now.dDown)} today so far` : `${signed(now.dDown)} on ${short(now.date)}`),
-      tile("Average rating", percent(now.score), `${Object.values(db.maps).filter((m) => !m.removed).length} maps`),
-      tile("Upvotes per day, last 7 days", one(week), `${one(before)} the 7 days before`),
-      tile(`Until ${int(goal)} upvotes`, eta == null ? "–" : `${int(eta)} days`, eta == null ? null : `${medium(addDays(today(), eta))}, at ${one(pace)} per day (last 90 days)`)),
+      tile("Upvotes", int(now.up), now.partial ? `${signed(now.dUp)} today so far` : `${signed(now.dUp)} on ${short(now.date)}`, "c-up"),
+      tile("Downvotes", int(now.down), now.partial ? `${signed(now.dDown)} today so far` : `${signed(now.dDown)} on ${short(now.date)}`, "c-down"),
+      tile("Average rating", percent(now.score), `${Object.values(db.maps).filter((m) => !m.removed).length} maps`, "c-score"),
+      tile("Upvotes per day, last 7 days", one(week), `${one(before)} the 7 days before`, "c-pace"),
+      tile(`Until ${int(goal)} upvotes`, eta == null ? "–" : `${int(eta)} days`, eta == null ? null : `${medium(addDays(today(), eta))}, at ${one(pace)} per day (last 90 days)`, "c-goal")),
     filters(),
     chartCards(series),
     h("div", { class: "charts" },
       h("section", { class: "card" }, h("h2", {}, "Most upvoted maps in this period"),
-        result && !result.whole && h("p", { class: "hint" }, `Counted from ${medium(result.base)}, when tracking per map began.`),
+        trackingNotice() && h("p", { class: "hint" }, trackingNotice()),
         top.length ? h("ol", { class: "list" }, top.map(([id, g]) => h("li", {}, h("div", { class: "grow" }, mapLink(db.maps[id])), h("strong", {}, signed(g.up)))))
           : h("p", { class: "empty" }, "No upvotes per map recorded in this period yet.")),
       h("section", { class: "card" }, h("h2", {}, "Latest events in this period"),
@@ -391,7 +736,7 @@ function dayPage(date = today()) {
   let perMap;
   if (!result) {
     perMap = h("p", { class: "empty" }, date < db.trackedDates[0]
-      ? `Tracking per map began on ${medium(db.trackedDates[0])}. For earlier days only the totals are known.`
+      ? `Map-specific tracking started on ${medium(trackedSince())}. For earlier days only the totals are known.`
       : "There is no snapshot for this day.");
   } else {
     const rows = Object.entries(db.daily[date]).filter(([id]) => db.maps[id]).map(([id, v]) => ({
@@ -413,7 +758,7 @@ function dayPage(date = today()) {
     perMap = [
       result.whole
         ? h("label", { class: "hint" }, h("input", { type: "checkbox", onchange: (e) => draw(e.target.checked) }), " Also show maps without new votes")
-        : h("p", { class: "hint" }, "This is the first day tracked per map, so there is nothing to compare it with yet."),
+        : h("p", { class: "hint" }, `Map-specific tracking started on ${medium(trackedSince())}, so what each map gained on this day isn't known.`),
       box,
     ];
   }
@@ -422,19 +767,30 @@ function dayPage(date = today()) {
     h("div", { class: "title" },
       h("h1", {}, long(date)),
       h("div", { class: "daynav" },
-        h("button", { "aria-label": "Previous day", disabled: date <= first, onclick: () => go(addDays(date, -1)) }, "←"),
+        h("button", { "aria-label": "Previous day", disabled: date <= first, onclick: () => go(addDays(date, -1)) }, icon("chevron-left")),
         h("input", { type: "date", value: date, min: first, max: today(), "aria-label": "Day", onchange: (e) => e.target.value && go(e.target.value) }),
-        h("button", { "aria-label": "Next day", disabled: date >= today(), onclick: () => go(addDays(date, 1)) }, "→"))),
+        h("button", { "aria-label": "Next day", disabled: date >= today(), onclick: () => go(addDays(date, 1)) }, icon("chevron-right")))),
     row ? h("div", { class: "tiles" },
-      tile("Upvotes gained", signed(row.dUp), row.partial ? "Still counting" : row.span > 1 ? `Covers ${row.span} days, a snapshot was missed` : null),
-      tile("Downvotes gained", signed(row.dDown)),
-      tile("Upvotes", int(row.up)), tile("Downvotes", int(row.down)), tile("Average rating", percent(row.score)))
+      tile("Upvotes gained", signed(row.dUp), row.partial ? "Still counting" : row.span > 1 ? `Covers ${row.span} days, a snapshot was missed` : null, "c-up"),
+      tile("Downvotes gained", signed(row.dDown), null, "c-down"),
+      tile("Upvotes", int(row.up), null, "c-up"), tile("Downvotes", int(row.down), null, "c-down"), tile("Average rating", percent(row.score), null, "c-score"))
       : h("p", { class: "empty" }, "There are no totals for this day."),
     h("section", { class: "card" }, h("div", { class: "title" }, h("h2", {}, "Events"),
-      getToken() && h("button", { onclick: () => editEvent(null, date) }, "Add event")),
+      getToken() && h("button", { class: "primary", onclick: () => editEvent({ date }) }, icon("plus"), "Add event")),
       events.length ? h("ul", { class: "list" }, events.map((e) => eventItem(e, { withDate: false }))) : h("p", { class: "empty" }, "Nothing noted for this day.")),
     h("section", { class: "card" }, h("h2", {}, "Per map"), perMap),
   ];
+}
+
+function pill(status) {
+  const ranked = status.startsWith("Ranked");
+  const name = ranked ? "star" : status === "Planned" ? "clock" : null;
+  return h("span", { class: `pill ${ranked ? "ranked" : ""}` }, name && icon(name), status);
+}
+// The faint wash of the cover behind a card.
+function washed(map, el) {
+  if (map.cover) el.style.setProperty("--cover", `url("${map.cover}")`);
+  return el;
 }
 
 const statusOf = (m) => [
@@ -445,53 +801,230 @@ const statusOf = (m) => [
 function mapsPage() {
   // Leave a period blank until there is a snapshot from before it.
   const gain = (days) => { const r = mapGains(addDays(today(), 1 - days), today()); return r?.whole ? r.gains : null; };
-  const periods = [1, 7, 30].map(gain);
+  const recent = [1, 7, 30].map(gain);
   const rows = Object.values(db.maps).filter((m) => latestOf(m.id)).map((map) => {
     const [up, down, score, reviews] = db.daily[latestOf(map.id)][map.id];
-    return { map, up, down, score, reviews, gains: periods.map((g) => g?.get(map.id)?.up), date: localDate(new Date(map.uploaded)) };
+    return { map, up, down, score, reviews, gains: recent.map((g) => g?.get(map.id)?.up), date: localDate(new Date(map.uploaded)) };
   });
-  const box = h("div");
-  const draw = (query = "") => {
-    const q = query.toLowerCase();
-    box.replaceChildren(table([
-      { name: "Map", value: (r) => r.map.song, cell: (r) => mapLink(r.map) },
-      { name: "Uploaded", value: (r) => r.map.uploaded, cell: (r) => medium(r.date), num: true },
-      { name: "Upvotes", value: (r) => r.up, cell: (r) => int(r.up), num: true },
-      { name: "Downvotes", value: (r) => r.down, cell: (r) => int(r.down), num: true },
-      { name: "Rating", value: (r) => r.score, cell: (r) => percent(r.score), num: true },
-      { name: "Today", value: (r) => r.gains[0], cell: (r) => signed(r.gains[0]), num: true },
-      { name: "7 days", value: (r) => r.gains[1], cell: (r) => signed(r.gains[1]), num: true },
-      { name: "30 days", value: (r) => r.gains[2], cell: (r) => signed(r.gains[2]), num: true },
-      { name: "Reviews", value: (r) => r.reviews, cell: (r) => int(r.reviews), num: true },
-      { name: "Status", value: (r) => statusOf(r.map).join(", "), cell: (r) => statusOf(r.map).join(", ") },
-    ], rows.filter((r) => `${r.map.name} ${r.map.artist} ${r.map.song}`.toLowerCase().includes(q)), { sort: 2 }));
+  const columns = [
+    { name: "Map", value: (r) => r.map.song, cell: (r) => mapLink(r.map) },
+    { name: "Uploaded", value: (r) => r.map.uploaded, cell: (r) => medium(r.date), num: true },
+    { name: "Upvotes", value: (r) => r.up, cell: (r) => int(r.up), num: true },
+    { name: "Downvotes", value: (r) => r.down, cell: (r) => int(r.down), num: true },
+    { name: "Rating", value: (r) => r.score, cell: (r) => percent(r.score), num: true },
+    { name: "Today", value: (r) => r.gains[0], cell: (r) => signed(r.gains[0]), num: true },
+    { name: "7 days", value: (r) => r.gains[1], cell: (r) => signed(r.gains[1]), num: true },
+    { name: "30 days", value: (r) => r.gains[2], cell: (r) => signed(r.gains[2]), num: true },
+    { name: "Reviews", value: (r) => r.reviews, cell: (r) => int(r.reviews), num: true },
+    { name: "Status", value: (r) => statusOf(r.map).join(", "), cell: (r) => statusOf(r.map).join(", ") },
+  ];
+  // [most first, least first]
+  const sorts = {
+    Uploaded: ["Latest", "Oldest"],
+    Upvotes: ["Most upvotes", "Fewest upvotes"],
+    Downvotes: ["Most downvotes", "Fewest downvotes"],
+    Rating: ["Highest rating", "Lowest rating"],
+    Today: ["Most upvotes today", "Fewest upvotes today"],
+    "7 days": ["Most upvotes in 7 days", "Fewest upvotes in 7 days"],
+    "30 days": ["Most upvotes in 30 days", "Fewest upvotes in 30 days"],
   };
+  const box = h("div");
+  const draw = () => {
+    const q = maps.query.toLowerCase();
+    const shown = rows.filter((r) => `${r.map.name} ${plainName(r.map)}`.toLowerCase().includes(q));
+    const by = columns.findIndex((c) => c.name === maps.sort);
+    if (!shown.length) box.replaceChildren(h("p", { class: "empty" }, "No maps found."));
+    else if (maps.layout === "table") box.replaceChildren(h("section", { class: "card" }, table(columns, shown, { sort: by, descending: !maps.reversed })));
+    else {
+      const value = columns[by].value;
+      shown.sort((a, b) => {
+        const x = value(a), y = value(b);
+        if (x == null || y == null) return (x == null) - (y == null); // unknown always goes last
+        return ((x < y) - (x > y) || b.up - a.up) * (maps.reversed ? -1 : 1);
+      });
+      box.replaceChildren(h("div", { class: "mapgrid" }, shown.map(mapCard)));
+    }
+  };
+  // The menu, with a button attached that turns the order around. The names in the menu follow the order.
+  const sortLabel = h("span", {});
+  const sortButtons = Object.keys(sorts).map((key) => h("button", {
+    type: "button", onclick: () => { maps.sort = key; sortMenu.open = false; updateSort(); },
+  }));
+  const reverse = h("button", { type: "button", class: "reverse", onclick: () => { maps.reversed = !maps.reversed; updateSort(); } });
+  const sortMenu = h("details", { class: "menu" },
+    h("summary", { title: "Sort by" }, sortLabel, icon("chevron-down")),
+    h("div", { class: "sorts", role: "group", "aria-label": "Sort by" }, sortButtons));
+  const showSort = () => {
+    const order = Number(maps.reversed);
+    sortLabel.textContent = sorts[maps.sort][order];
+    Object.keys(sorts).forEach((key, i) => {
+      sortButtons[i].textContent = sorts[key][order];
+      sortButtons[i].setAttribute("aria-pressed", String(maps.sort === key));
+    });
+    reverse.replaceChildren(icon(maps.reversed ? "sort-amount-down-alt" : "sort-amount-down"));
+    reverse.title = `Reverse the order (now: ${sorts[maps.sort][order].toLowerCase()})`;
+    reverse.setAttribute("aria-label", reverse.title);
+  };
+  const updateSort = () => { showSort(); draw(); };
+  showSort();
+  const layout = (value, label, name) => h("button", {
+    "aria-pressed": String(maps.layout === value),
+    onclick: () => { maps.layout = value; localStorage.setItem("mapsLayout", value); render(); },
+  }, icon(name), label);
   draw();
   return [
-    h("div", { class: "title" }, h("h1", {}, `${rows.length} maps`),
-      h("input", { type: "search", placeholder: "Search maps", "aria-label": "Search maps", oninput: (e) => draw(e.target.value) })),
-    !periods[2] && h("p", { class: "hint" }, `Tracking per map began on ${medium(db.trackedDates[0])}. Upvotes per period appear once there is a snapshot from before that period.`),
-    h("section", { class: "card" }, box),
+    h("h1", {}, `${rows.length} maps`),
+    h("div", { class: "filters sticky" },
+      h("label", { class: "search" }, icon("search"), h("input", {
+        type: "search", placeholder: "Search maps", "aria-label": "Search maps", value: maps.query, oninput: (e) => { maps.query = e.target.value; draw(); },
+      })),
+      h("div", { class: "sort" }, reverse, sortMenu),
+      h("div", { class: "segments", role: "group", "aria-label": "Layout" }, layout("cards", "Cards", "th-large"), layout("table", "Table", "table"))),
+    !recent[2] && h("p", { class: "hint" }, `Map-specific tracking started on ${medium(trackedSince())}. Upvotes per period appear once the whole period is tracked.`),
+    box,
   ];
 }
+const maps = { query: "", sort: "Uploaded", reversed: false, layout: localStorage.getItem("mapsLayout") ?? "cards" };
+
+// The cover, with BeatSaver's badge on it if the map is curated.
+const coverBox = (map, size) => h("div", { class: "cover-box" }, cover(map, size),
+  map.curatedAt && h("span", { class: "curated-badge", title: "Curated" }, icon("award")));
+
+// A big card for a map or pack.
+function bigCard({ href, item, name, details, pills, up, down, score, gains = [] }) {
+  const gain = (label, n) => n != null && h("span", { class: n > 0 ? "gain" : "gain none" }, `${signed(n)} ${label}`);
+  const share = h("span", {});
+  share.style.width = percent(score);
+  return washed(item, h("a", { class: "mapcard", href },
+    coverBox(item, 120),
+    h("div", { class: "info" },
+      h("div", { class: "card-title", title: item.name }, name),
+      details.map(([name, text, title]) => h("div", { class: "detail dim", title }, icon(name), text)),
+      pills && h("div", { class: "pills" }, pills),
+      up != null && h("div", { class: "card-bottom" }, votes(up, down), h("span", { class: "dim" }, percent(score)),
+        h("span", { class: "gains" }, gain("today", gains[0]), gain("in 7 days", gains[1])))),
+    up != null && h("span", { class: "rating-bar" }, share)));
+}
+const mapCard = (r) => bigCard({
+  ...r, href: `#/map/${r.map.id}`, item: r.map, name: mapName(r.map), details: [["calendar-alt", medium(r.date), "Uploaded"]],
+  pills: statusOf(r.map).filter((x) => x !== "Curated").map(pill),
+});
+
+const fact = (type, text) => h("span", {}, typeIcon(type), text);
+function rankedOn(map, site) {
+  // BeatLeader tells when; for ScoreSaber it's the day the collector noticed.
+  const date = site === "BeatLeader" && map.blRankedAt ? localDate(new Date(map.blRankedAt))
+    : db.autoEvents.findLast((e) => e.mapId === map.id && e.title === `Ranked on ${site}`)?.date;
+  return `Ranked on ${site}${date ? ` on ${medium(date)}` : ""}`;
+}
+
+const mapperLinks = (map) => map.mappers.flatMap((m, i) => [i > 0 && ", ", h("a", { href: `https://beatsaver.com/profile/${m.id}`, target: "_blank", rel: "noopener" }, m.name)]);
 
 function mapPage(id) {
-  const map = db.maps[id];
+  const map = mapOf(id);
   const rows = map ? mapRows(id) : [];
   if (!rows.length) return notFound();
   const now = rows.at(-1);
-  const events = db.allEvents.filter((e) => e.mapId === id);
+  const packs = allPacks().filter((p) => p.maps.includes(id));
+  const isAbout = (e) => e.mapId === id || (e.type === "pack" && packs.some((p) => p.id === e.packId));
+  const events = db.allEvents.filter(isAbout);
+  const since = trackedSince([id]);
   return [
-    h("div", { class: "maphead" }, cover(map, 96), h("div", {}, h("h1", {}, map.name),
-      h("p", { class: "dim" }, `Uploaded ${medium(localDate(new Date(map.uploaded)))}${statusOf(map).map((s) => ` · ${s}`).join("")}`),
-      h("a", { href: `https://beatsaver.com/maps/${encodeURIComponent(id)}`, target: "_blank", rel: "noopener" }, "Open on BeatSaver"))),
+    washed(map, h("div", { class: "maphead" }, coverBox(map, 128), h("div", {}, h("h1", { title: map.name }, mapName(map)),
+      h("div", {}, icon("user", "lead"), "Mapped by ", mapperLinks(map)),
+      h("div", { class: "facts" },
+        fact("upload", `Uploaded on ${medium(localDate(new Date(map.uploaded)))}`),
+        map.curatedAt && fact("curated", `Curated on ${medium(localDate(new Date(map.curatedAt)))}`),
+        map.ssRanked && fact("ranking", rankedOn(map, "ScoreSaber")),
+        map.blRanked && fact("ranking", rankedOn(map, "BeatLeader")),
+        since && h("span", {}, icon("chart-line"), `Tracking ${since > today() ? "starts" : "started"} on ${medium(since)}`),
+        packs.map((p) => h("span", {}, typeIcon("pack"), "Part of ", h("a", { href: `#/pack/${p.id}` }, p.name)))),
+      h("div", { class: "pills" }, statusOf(map).filter((x) => x !== "Curated" && !x.startsWith("Ranked")).map(pill)),
+      h("a", { href: `https://beatsaver.com/maps/${encodeURIComponent(id)}`, target: "_blank", rel: "noopener" }, "Open on BeatSaver ", icon("external-link-alt"))))),
     h("div", { class: "tiles" },
-      tile("Upvotes", int(now.up), now.dUp == null ? null : `${signed(now.dUp)} ${now.partial ? "today so far" : `on ${short(now.date)}`}`),
-      tile("Downvotes", int(now.down)), tile("Rating", percent(now.score)), tile("Reviews", int(now.reviews))),
+      tile("Upvotes", int(now.up), now.dUp == null ? null : `${signed(now.dUp)} ${now.partial ? "today so far" : `on ${short(now.date)}`}`, "c-up"),
+      tile("Downvotes", int(now.down), null, "c-down"), tile("Rating", percent(now.score), null, "c-score"), tile("Reviews", int(now.reviews), null, "c-pace")),
     filters(),
-    rows.length < 3 && h("p", { class: "hint" }, `Tracking this map began on ${medium(rows[0].date)}, the charts fill up from there.`),
-    chartCards(rows, id),
-    h("section", { class: "card" }, h("h2", {}, "Events"), h("ul", { class: "list" }, events.map((e) => eventItem(e)))),
+    chartCards(rows, { id, ids: [id], isAbout, notice: trackingNotice([id]) }),
+    h("section", { class: "card" }, h("h2", {}, "Events related to this map"), events.length ? h("ul", { class: "list" }, events.map((e) => eventItem(e, { onPageOf: id }))) : h("p", { class: "empty" }, "No events yet.")),
+  ];
+}
+
+function packsPage() {
+  const packs = allPacks();
+  const cards = packs.map((pack) => {
+    const now = packRows(pack).at(-1);
+    const count = `${pack.maps.length} ${pack.maps.length === 1 ? "map" : "maps"}`;
+    const gains = [1, 7].map((days) => {
+      const result = mapGains(addDays(today(), 1 - days), today(), pack.maps);
+      return result?.whole ? [...result.gains.values()].reduce((n, g) => n + g.up, 0) : null;
+    });
+    const release = releaseOf(pack);
+    return bigCard({ ...now, href: `#/pack/${pack.id}`, item: pack, name: pack.name, gains,
+      details: [["calendar-alt", release ? medium(release.date) : "No release date yet", release && releasedOn(release)], ["map", count]], pills: pack.planned && [pill("Planned")] });
+  });
+  return [
+    h("div", { class: "title" }, h("h1", {}, `${packs.length} packs`),
+      getToken() && h("div", { class: "daynav" }, h("button", { onclick: () => editEvent({ type: "pack" }) }, icon("plus"), "Add pack release"),
+        h("button", { class: "primary", onclick: () => editPlan() }, icon("plus"), "Plan a pack"))),
+    h("p", { class: "hint" }, "Your curated BeatSaver playlists and planned packs. Votes are those of all maps in a pack, including maps by others."),
+    cards.length ? h("div", { class: "mapgrid" }, cards) : h("p", { class: "empty" }, "No packs yet."),
+  ];
+}
+
+function packPage(id) {
+  const pack = db.packs[packIdOf(id)];
+  if (!pack) return notFound();
+  id = pack.id;
+  const release = releaseOf(pack), rows = packRows(pack), now = rows.at(-1);
+  const curated = pack.curatedAt && localDate(new Date(pack.curatedAt));
+  // Packs are featured on Mondays, so that's the first guess.
+  const setRelease = () => editEvent(release ?? { type: "pack", packId: id, date: curated ? groupStart(curated, "week") : addDays(groupStart(today(), "week"), 7) });
+  const isAbout = (e) => e.packId === id;
+  const events = db.allEvents.filter(isAbout);
+  const head = washed(pack, h("div", { class: "maphead" }, coverBox(pack, 128), h("div", {}, h("h1", {}, pack.name),
+    h("div", { class: "facts" },
+      fact("pack", release ? releasedOn(release) : "No release date yet"),
+      curated && fact("curated", `Curated on ${medium(curated)}`)),
+    pack.planned ? h("div", { class: "pills" }, pill("Planned"), pack.playlistId && h("span", { class: "dim" }, "Switches to your BeatSaver playlist once that's public"))
+      : h("a", { href: playlistUrl(id), target: "_blank", rel: "noopener" }, "Open on BeatSaver ", icon("external-link-alt")),
+    getToken() && h("div", { class: "filters" }, h("button", { type: "button", onclick: setRelease }, icon("pen"), release ? "Change release date" : "Set release date"),
+      pack.plan && h("button", { type: "button", onclick: () => editPlan(pack.plan) }, icon("pen"), "Edit planned pack")))));
+  const pending = pack.maps.filter((mapId) => !latestOf(mapId));
+  const pendingNote = pending.length > 0 && h("section", { class: "card" }, h("h2", {}, "Waiting for their first snapshot"),
+    h("p", { class: "hint" }, "Usually within a few minutes after saving. Reload the page to check."),
+    h("ul", { class: "list" }, pending.map((mapId) => h("li", {}, mapOf(mapId) ? [cover(mapOf(mapId)), h("span", {}, mapName(mapOf(mapId)))] : mapId))));
+  if (!now) return [head, pendingNote || h("p", { class: "empty" }, pack.planned ? "There are no maps in this pack yet." : "The maps of this pack show up after the next snapshot.")];
+
+  const { from, to } = range();
+  const result = mapGains(from, to, pack.maps);
+  const maps = pack.maps.filter(latestOf).map((mapId) => {
+    const [up, down, score] = numbersOf(latestOf(mapId), mapId);
+    return { map: mapOf(mapId), mine: !!db.maps[mapId], up, down, score, gained: result?.gains.get(mapId)?.up };
+  });
+  const mine = maps.filter((m) => m.mine);
+  const notice = trackingNotice(pack.maps, "Tracking of all maps in this pack");
+  const gainedToday = now.dUp == null ? null : `${signed(now.dUp)} ${now.partial ? "today so far" : `on ${short(now.date)}`}`;
+  return [
+    head,
+    h("div", { class: "tiles" },
+      tile("Upvotes", int(now.up), gainedToday, "c-up"),
+      tile("Downvotes", int(now.down), null, "c-down"),
+      tile("Average rating", percent(now.score), null, "c-score"),
+      tile("Maps", int(maps.length), mine.length === maps.length ? "All uploaded by you" : `${mine.length} uploaded by you, with ${int(mine.reduce((n, m) => n + m.up, 0))} upvotes`, "c-pace")),
+    pendingNote,
+    filters(),
+    chartCards(rows, { id, ids: pack.maps, isAbout, notice }),
+    h("section", { class: "card" }, h("h2", {}, "Maps in this pack"), notice && h("p", { class: "hint" }, notice), table([
+      { name: "Map", value: (r) => r.map.song, cell: (r) => mapLink(r.map) },
+      { name: "Mappers", value: (r) => r.map.mappers[0].name, cell: (r) => r.map.mappers.map((m) => m.name).join(", ") },
+      { name: "Gained in this period", value: (r) => r.gained, cell: (r) => signed(r.gained), num: true },
+      { name: "Upvotes", value: (r) => r.up, cell: (r) => int(r.up), num: true },
+      { name: "Downvotes", value: (r) => r.down, cell: (r) => int(r.down), num: true },
+      { name: "Rating", value: (r) => r.score, cell: (r) => percent(r.score), num: true },
+    ], maps, { sort: 3 })),
+    h("section", { class: "card" }, h("h2", {}, "Events related to this pack"),
+      events.length ? h("ul", { class: "list" }, events.map((e) => eventItem(e, { onPageOf: id }))) : h("p", { class: "empty" }, "No events yet.")),
   ];
 }
 
@@ -504,12 +1037,10 @@ function eventsPage() {
   };
   draw();
   return [
-    h("div", { class: "title" }, h("h1", {}, "Events"), getToken() && h("button", { class: "primary", onclick: () => editEvent() }, "Add event")),
+    h("div", { class: "title" }, h("h1", {}, "Events"), getToken() && h("button", { class: "primary", onclick: () => editEvent() }, icon("plus"), "Add event")),
     h("p", { class: "hint" }, `Uploads, curations, rankings and new versions are noticed automatically. ${getToken() ? "Add anything else yourself." : "Unlock editing to add others."}`),
-    h("div", { class: "filters" }, h("label", {}, "Show ", h("select", {
-      value: eventFilter, onchange: (e) => { eventFilter = e.target.value; draw(); },
-    }, h("option", { value: "manual" }, "added by me"), h("option", { value: "all" }, "everything"),
-      Object.entries(TYPES).map(([k, t]) => h("option", { value: k }, `${t.icon} ${t.label}`))))),
+    h("div", { class: "filters" }, dropdown("Show", [{ value: "manual", text: "Added by me" }, { value: "all", text: "Everything" },
+      ...Object.entries(TYPES).map(([type, t]) => ({ value: type, text: t.label, type }))], eventFilter, (value) => { eventFilter = value; draw(); })),
     h("section", { class: "card" }, list),
   ];
 }
@@ -551,7 +1082,7 @@ function render() {
   hideTip();
   drawCharts = null;
   const [, page = "", arg] = location.hash.split("/");
-  const pages = { "": overview, day: () => dayPage(arg), maps: mapsPage, map: () => mapPage(arg), events: eventsPage };
+  const pages = { "": overview, day: () => dayPage(arg), maps: mapsPage, map: () => mapPage(arg), packs: packsPage, pack: () => packPage(arg), events: eventsPage };
   const last = series.at(-1);
   const age = (Date.now() - Date.parse(last.at)) / 36e5;
   main.replaceChildren(...[
@@ -560,10 +1091,12 @@ function render() {
     ...(pages[page] ?? notFound)().flat(),
     h("footer", { class: "dim" }, `Last snapshot ${new Date(last.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: TIME_ZONE })}`),
   ].filter(Boolean));
-  const tab = page === "map" ? "maps" : page;
-  for (const a of document.querySelectorAll("nav a")) {
-    if (a.hash.slice(2) === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
-  }
+  const tab = { map: "maps", pack: "packs" }[page] ?? page;
+  updateShell(tab);
+  const recent = Object.values(db.maps).filter((m) => !m.removed).sort((a, b) => b.uploaded.localeCompare(a.uploaded)).slice(0, 8);
+  const subject = page === "map" ? mapOf(arg) : page === "pack" ? db.packs[packIdOf(arg)] : null;
+  setGlow(subject ? [subject.cover] : recent.map((m) => m.cover));
+  stick();
 }
 
 async function start() {
@@ -571,8 +1104,7 @@ async function start() {
   try {
     prepare(await load());
     if (!series.length || !db.trackedDates.length) throw new Error("There are no snapshots in the repository yet.");
-    header.hidden = false;
-    lock.textContent = getToken() ? "Lock editing" : "Unlock editing";
+    setLocked(!getToken());
     render();
   } catch (err) {
     db = null;
@@ -581,8 +1113,15 @@ async function start() {
   }
 }
 
+// The filters stay at the top while scrolling, and get a background once they're stuck there.
+function stick() {
+  const bar = document.querySelector("main > .filters.sticky");
+  bar?.classList.toggle("stuck", scrollY > 0 && bar.getBoundingClientRect().top <= parseFloat(getComputedStyle(bar).top) + 1);
+}
+addEventListener("scroll", stick, { passive: true });
+
 addEventListener("hashchange", () => { render(); scrollTo(0, 0); });
-lock.addEventListener("click", () => {
+buildShell(() => {
   if (!getToken()) return unlockDialog();
   clearToken();
   start();

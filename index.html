@@ -5,23 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://*.beatsaver.com; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#191919">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' https://*.beatsaver.com; connect-src 'self' https://api.github.com https://api.beatsaver.com; base-uri 'none'; form-action 'none'">
 <title>BeatSaver stats</title>
 <link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,100..1000;1,9..40,100..1000&amp;display=swap">
 <link rel="stylesheet" href="style.css">
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<header class="top" hidden>
-  <a class="brand" href="#/"><img src="icon.svg" alt="" width="24" height="24">BeatSaver stats</a>
-  <nav>
-    <a href="#/">Overview</a>
-    <a href="#/day">Day by day</a>
-    <a href="#/maps">Maps</a>
-    <a href="#/events">Events</a>
-  </nav>
-  <button id="lock" class="quiet">Unlock editing</button>
-</header>
+<div id="glow" aria-hidden="true"></div>
+<header id="topbar"></header>
+<div id="backdrop"></div>
+<aside id="sidebar" aria-label="Navigation"></aside>
 <main id="main"></main>
 <div id="tip" role="status" hidden></div>
 </body>
