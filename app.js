@@ -1,4 +1,4 @@
-import { chart, hideTip } from "./chart.js";
+import { chart, counter, hideTip, withTip } from "./chart.js";
 import { REPO, TIME_ZONE } from "./config.js";
 import { h } from "./dom.js";
 import { icon } from "./icons.js";
@@ -108,6 +108,10 @@ function prepare(data) {
   db = data;
   db.trackedDates = Object.keys(db.daily).sort();
   db.playDates = Object.keys(db.plays).filter((d) => Object.keys(db.plays[d]).length).sort();
+  // Exact counting starts the day after the first totals were stored. Before that there are estimates.
+  const firstTotals = Object.keys(db.plays).sort()[0];
+  db.exactFrom = firstTotals ? addDays(firstTotals, 1) : null;
+  db.firstPlay = Object.keys(db.exactFrom ? db.estimated : {}).filter(mapOf).map((id) => db.estimated[id].from).sort()[0] ?? null;
   db.firstSeen = new Map();
   for (const date of db.trackedDates) {
     for (const id of [...Object.keys(db.daily[date]), ...Object.keys(db.packDaily[date] ?? {})]) if (!db.firstSeen.has(id)) db.firstSeen.set(id, date);
@@ -180,51 +184,123 @@ function playsSince(ids) {
   // Maps by others can start later. A new map of mine is counted from its first day.
   return (ids ?? []).filter((id) => !db.maps[id]).map((id) => db.playDates.find((d) => db.plays[d][id]) ?? addDays(today(), 1)).concat(first).sort().at(-1);
 }
-// All plays from `from` to `to` added up, also per map. Null if no day in there was counted.
+// All plays from `from` to `to` added up, also per map. Null if nothing is known about those days.
+// Before db.exactFrom each player's latest score counts as their new play, and there are no improved scores (see import-plays.mjs).
 function playsIn(from, to, ids = myMaps()) {
-  const sum = { fresh: 0, improved: 0, both: 0, onlyBl: 0, onlySs: 0, days: 0, perMap: new Map() };
-  let known = false;
+  const sum = { fresh: 0, improved: 0, both: 0, onlyBl: 0, onlySs: 0, days: 0, exact: false, perMap: new Map() };
+  const add = (id, key, n) => {
+    if (!sum.perMap.has(id)) sum.perMap.set(id, { fresh: 0, improved: 0, total: 0 });
+    const map = sum.perMap.get(id);
+    map[key] += n; map.total += n;
+    sum[key] += n;
+  };
+  if (db.exactFrom && from < db.exactFrom) {
+    const last = to < db.exactFrom ? to : addDays(db.exactFrom, -1);
+    for (const id of ids) {
+      const known = db.estimated[id];
+      if (!known || last < known.from) continue;
+      const start = Math.max(0, daysBetween(known.from, from)), end = daysBetween(known.from, last) + 1;
+      const [n, both, onlySs] = [known.plays, known.both, known.onlySs].map((list) => list.slice(start, end).reduce((a, b) => a + b, 0));
+      sum.both += both; sum.onlySs += onlySs; sum.onlyBl += n - both - onlySs;
+      add(id, "fresh", n);
+    }
+  }
   for (const date of db.playDates) {
     if (date < from || date > to) continue;
     sum.days = Math.max(sum.days, db.plays[date].days ?? 1);
     for (const id of ids) {
       const v = db.plays[date][id];
       if (!v) continue;
-      known = true;
-      sum.both += v[0]; sum.onlyBl += v[1]; sum.onlySs += v[2]; sum.improved += v[3];
-      const map = sum.perMap.get(id) ?? { fresh: 0, improved: 0 };
-      map.fresh += newPlays(v); map.improved += v[3];
-      sum.perMap.set(id, map);
+      sum.exact = true;
+      sum.both += v[0]; sum.onlyBl += v[1]; sum.onlySs += v[2];
+      add(id, "fresh", newPlays(v));
+      add(id, "improved", v[3]);
     }
   }
-  sum.fresh = sum.both + sum.onlyBl + sum.onlySs;
-  return known ? sum : null;
+  sum.total = sum.fresh + sum.improved;
+  return sum.perMap.size ? sum : null;
 }
-// The same for the last so many counted days, or null if they aren't all there. Today isn't counted yet.
-function recentPlays(days, ids) {
-  const to = addDays(today(), -1), from = addDays(to, 1 - days), since = playsSince(ids);
-  return since && since <= from && db.playDates.at(-1) >= to ? playsIn(from, to, ids) : null;
+// The same for the last so many days, or null if not all of them are known. Today isn't counted yet.
+function recentPlays(days, exact) {
+  const to = addDays(today(), -1), from = addDays(to, 1 - days), since = exact ? playsSince() : db.firstPlay ?? playsSince();
+  const upToDate = db.playDates.at(-1) >= to || (db.exactFrom > to && db.firstPlay);
+  return since && since <= from && upToDate ? playsIn(from, to) : null;
 }
 const count = (n, one, many) => `${int(n)} ${n === 1 ? one : many}`;
 function playsTile(ids) {
   const last = db.playDates.at(-1), plays = last && playsIn(last, last, ids);
-  return plays && tile(`New plays on ${short(last)}`, int(plays.fresh), `and ${count(plays.improved, "improved score", "improved scores")}`, "c-plays");
+  return plays && plays.exact && tile(`New plays on ${short(last)}`, int(plays.fresh), `and ${count(plays.improved, "improved score", "improved scores")}`, "c-plays");
 }
-function playsCard(data, per, ids) {
-  const since = playsSince(ids);
-  const points = data.map((d) => {
-    const plays = playsIn(d.start, d.end, ids);
-    const point = { ...d, average: undefined, partial: false, notes: [], value: plays && plays.fresh + plays.improved, top: plays?.improved };
+const importedNotice = () => `Score tracking started on ${medium(db.exactFrom)}, so data from before that date might be inaccurate.`;
+// The totals of the chosen period, next to a chart's title. They count from what they last showed on this page.
+let counted = { page: null, last: {} };
+function countFrom(name, n) {
+  if (counted.page !== location.hash) counted = { page: location.hash, last: {} };
+  const from = counted.last[name] ?? 0;
+  counted.last[name] = n;
+  return from;
+}
+function totals(items) {
+  return h("div", { class: "totals" }, items.filter(Boolean).map(({ name, n, format, lead, unit, extra, about }) => {
+    const from = countFrom(name, n);
+    const total = h("span", about ? { tabindex: 0 } : { title: `${name} in this period` }, lead, counter(from, n, format), unit && h("small", {}, unit));
+    return h("span", { class: "compared" }, about ? withTip(total, about) : total, extra);
+  }));
+}
+// A pill with the difference from the same number of days before the chosen period. Null if not all of those days are known.
+// first: the first known day, end: the last one that counts, between(a, b): the total of those days.
+function comparison({ name, what, first, end, between, downvotes, notes = [] }) {
+  const { from } = range();
+  const days = daysBetween(from, end) + 1, before = addDays(from, -days), last = addDays(from, -1);
+  if (days < 1 || !first || first > before) return null;
+  const was = between(before, last), diff = between(from, end) - was;
+  // More is good and points up, but more downvotes is bad and points down. The color follows the number while it counts.
+  const kindOf = (n) => (!n ? "same" : (n > 0) !== !!downvotes ? "good" : downvotes ? "bad downvotes" : "bad");
+  const text = `${diff ? `${int(Math.abs(diff))} ${diff > 0 ? "more" : "fewer"}` : "Just as many"} ${what} ${diff ? "than" : "as"} in the ${days === 1 ? "day" : `${int(days)} days`} before that`;
+  const dates = `${days === 1 ? medium(before) : `${medium(before)} – ${medium(last)}`}: ${signed(was)}`;
+  const pill = h("span", { tabindex: 0, role: "note", "aria-label": `${text}. ${dates}` }, h("i"));
+  pill.append(counter(countFrom(`${name} compared`, diff), diff, signed, (n) => { pill.className = `change ${kindOf(n)}`; }));
+  return withTip(pill, [text, dates, ...notes]);
+}
+function compareVotes(rows, key, what) {
+  const to = range().to, end = to < today() ? to : today();
+  return comparison({ name: key, what, end, downvotes: key === "dDown", first: rows.find((row) => row[key] != null)?.date,
+    between: (a, b) => rows.reduce((n, row) => (row.date >= a && row.date <= b ? n + (row[key] ?? 0) : n), 0),
+    notes: [end === today() && "Today is still being counted"] });
+}
+// Plays are counted after midnight, so this only compares the days that were counted.
+function comparePlays(key, what, first, ids) {
+  // The day the first totals were stored is known too, from the import.
+  const to = range().to, counted = Object.keys(db.plays).sort().at(-1);
+  if (!counted || !first) return null;
+  const end = to < counted ? to : counted;
+  return comparison({ name: key, what, end, first, between: (a, b) => playsIn(a, b, ids)?.[key] ?? 0,
+    notes: [end < to && "Today isn't included, as it's counted after midnight"] });
+}
+const sumOf = (data, key) => { const known = data.map((d) => d[key]).filter((n) => n != null); return known.length ? known.reduce((a, b) => a + b, 0) : null; };
+
+function playsCard(per, about, animate) {
+  const ids = about?.ids, since = playsSince(ids);
+  // Plays go back further than the votes per map, so this has its own days: from the first known play in the chosen period.
+  const { from, to } = range();
+  const firstPlay = db.exactFrom && (ids ?? myMaps()).map((id) => db.estimated[id]?.from).filter(Boolean).sort()[0];
+  const first = [firstPlay, since].filter(Boolean).sort()[0] ?? to;
+  const start = first > from ? first : from, end = to < today() ? to : today();
+  const rows = Array.from({ length: Math.max(0, daysBetween(start, end) + 1) }, (_, i) => { const date = addDays(start, i); return { date, partial: date === today() }; });
+  const points = grouped(rows, about).map((d) => {
+    const plays = playsIn(d.start > from ? d.start : from, d.end < to ? d.end : to, ids);
+    const point = { ...d, average: undefined, partial: false, notes: [], value: plays && plays.total,
+      parts: plays && [{ n: plays.fresh, color: "--plays" }, { n: plays.improved, color: "--improved" }] };
     if (!plays) return { ...point, notes: [d.partial ? "Counted after midnight" : "Plays weren't counted yet"] };
     const split = [[plays.both, "on both sites"], [plays.onlyBl, "only on BeatLeader"], [plays.onlySs, "only on ScoreSaber"]].filter(([n]) => n);
     if (plays.days > 1) point.notes.push(`Includes ${plays.days} days that were counted at once`);
     point.lines = [
       h("div", {}, h("strong", {}, int(plays.fresh)), plays.fresh === 1 ? " new play" : " new plays"),
       split.length > 0 && h("div", { class: "dim" }, split.map(([n, where]) => `${int(n)} ${where}`).join(", ")),
-      h("div", {}, h("strong", {}, int(plays.improved)), plays.improved === 1 ? " improved score" : " improved scores"),
+      plays.exact && h("div", {}, h("strong", {}, int(plays.improved)), plays.improved === 1 ? " improved score" : " improved scores"),
     ].filter(Boolean);
     if (ids?.length !== 1) point.maps = () => {
-      const list = [...plays.perMap].map(([id, p]) => ({ map: mapOf(id), n: p.fresh + p.improved })).filter((x) => x.map && x.n).sort((a, b) => b.n - a.n);
+      const list = [...plays.perMap].map(([id, p]) => ({ map: mapOf(id), n: p.total })).filter((x) => x.map && x.n).sort((a, b) => b.n - a.n);
       const rest = list.slice(8);
       return [
         ...list.slice(0, 8).map(({ map, n }) => h("div", { class: "tip-map" }, cover(map, 24), h("span", {}, mapName(map)), h("b", {}, int(n)))),
@@ -233,11 +309,18 @@ function playsCard(data, per, ids) {
     };
     return point;
   });
-  return h("section", { class: "card wide" }, h("h2", {}, `Plays per ${per}`),
-    h("p", { class: "hint" }, "First scores on a difficulty, on ScoreSaber or BeatLeader, and improved scores on BeatLeader. Counted once a day, after midnight."),
-    since && range().from < since && h("p", { class: "hint" }, `Play tracking ${since > today() ? "starts" : "started"} on ${medium(since)}.`),
-    h("div", { class: "legend" }, h("span", {}, "New plays"), h("span", { class: "improved" }, "Improved scores")),
-    chart(points, { kind: "bar", color: "--plays", topColor: "--improved", format: int, name: "Plays" }));
+  const showsImported = !!firstPlay && start < db.exactFrom;
+  const all = playsIn(from, to, ids);
+  return h("section", { class: "card wide" },
+    h("div", { class: "card-head" }, h("h2", {}, `Plays per ${per}`), all && totals([
+      { name: "New plays", n: all.fresh, extra: comparePlays("fresh", "new plays", first, ids), format: int, unit: all.fresh === 1 ? "new play" : "new plays", lead: h("i", { class: "swatch" }), about: [
+        `ScoreSaber: ${int(all.both + all.onlySs)}`, h("span", { class: "bright" }, `BeatLeader: ${int(all.both + all.onlyBl)}`),
+        all.both > 0 && `${int(all.both)} on both sites, counted once`] },
+      all.exact && { name: "Improved scores", n: all.improved, extra: comparePlays("improved", "improved scores", since && [since, db.exactFrom].sort().at(-1), ids), format: int, unit: all.improved === 1 ? "improved score" : "improved scores", lead: h("i", { class: "swatch improved" }), about: ["BeatLeader only"] },
+    ])),
+    showsImported && h("p", { class: "hint" }, importedNotice()),
+    since && since > db.exactFrom && from < since && h("p", { class: "hint" }, `All these maps are counted exactly since ${medium(since)}.`),
+    chart(points, { kind: "bar", color: "--plays", format: int, name: "Plays", animate }));
 }
 // How many scores each difficulty has on both sites.
 function scoresCard(id) {
@@ -268,9 +351,25 @@ const view = {
   to: null,
 };
 
+// The first day anything is known about, votes or plays.
+const firstDay = () => [series[0]?.date, db.firstPlay, today()].filter(Boolean).sort()[0];
+
 // The periods to pick from: the last so many days, and calendar months and years.
+// On a map's page there are also periods from its upload on. Everything is stored per day, so the day of the upload is the first one.
+function sinceUpload(now) {
+  const [, page, id] = location.hash.split("/");
+  const uploaded = page === "map" && mapOf(id)?.uploaded;
+  if (!uploaded) return {};
+  const from = localDate(new Date(uploaded));
+  return Object.fromEntries([2, 7, 30].map((days) => {
+    const to = addDays(from, days - 1);
+    return [`first${days}`, { label: `First ${days} days`, from, to: to < now ? to : now }];
+  }));
+}
+// The chosen period, or the last general one on pages that don't have it.
+const activePreset = (all) => [view.preset, localStorage.getItem("range")].find((key) => all[key]) ?? "90";
 function periods() {
-  const now = today(), first = series[0]?.date ?? now;
+  const now = today(), first = firstDay();
   const month = `${now.slice(0, 7)}-01`, lastMonth = `${addDays(month, -1).slice(0, 7)}-01`;
   const year = Number(now.slice(0, 4));
   const name = (date) => fmtDate(date, { month: "long" });
@@ -285,12 +384,13 @@ function periods() {
     lastmonth: { label: name(lastMonth), from: lastMonth, to: addDays(month, -1) },
     year: { label: String(year), from: `${year}-01-01`, to: now },
     lastyear: { label: String(year - 1), from: `${year - 1}-01-01`, to: `${year - 1}-12-31` },
+    ...sinceUpload(now),
   };
 }
 function range() {
   const all = periods();
   if (view.preset === "custom") return { label: "Custom", from: view.from ?? all.all.from, to: view.to ?? all.all.to };
-  return all[view.preset] ?? all[90];
+  return all[activePreset(all)];
 }
 const grouping = () => {
   if (view.group !== "auto") return view.group;
@@ -303,14 +403,14 @@ function filters() {
   const { label, from, to } = range();
   const all = periods();
   const preset = (key) => h("button", {
-    type: "button", "aria-pressed": String(view.preset === key),
+    type: "button", "aria-pressed": String(view.preset !== "custom" && activePreset(all) === key),
     onclick: () => {
       Object.assign(view, { preset: key, group: localStorage.getItem("group") ?? "auto" }); // also undoes zooming in
-      localStorage.setItem("range", key);
+      if (!key.startsWith("first")) localStorage.setItem("range", key);
       render();
     },
   }, all[key].label);
-  const input = (name, value) => h("input", { type: "date", required: true, value, min: series[0]?.date, max: today(), "aria-label": name });
+  const input = (name, value) => h("input", { type: "date", required: true, value, min: firstDay(), max: today(), "aria-label": name });
   const inputs = [input("From", from), input("To", to)];
   const per = (value, text) => h("button", {
     type: "button", "aria-pressed": String(view.group === value),
@@ -322,6 +422,7 @@ function filters() {
       h("div", { class: "presets", role: "group", "aria-label": "Period" },
         h("div", {}, ["7", "30", "90", "365", "all"].map(preset)),
         h("div", {}, ["month", "lastmonth", "year", "lastyear"].map(preset))),
+      all.first2 && [h("h3", {}, "Since upload"), h("div", { class: "segments", role: "group", "aria-label": "Since upload" }, ["first2", "first7", "first30"].map(preset))],
       h("h3", {}, "Custom"),
       h("form", { class: "custom", onsubmit: (e) => {
         e.preventDefault();
@@ -333,18 +434,27 @@ function filters() {
       h("div", { class: "segments", role: "group", "aria-label": "Show per" },
         per("auto", "Auto"), per("day", "Day"), per("week", "Week"), per("month", "Month"))));
   keepMenuOpen = false;
+  // Which events are marked on the charts, with one checkbox on top for all of them.
+  const types = Object.entries(TYPES);
+  const mark = (chosen, on) => {
+    for (const type of chosen) view.hidden[on ? "delete" : "add"](type);
+    localStorage.setItem("hiddenEvents", JSON.stringify([...view.hidden]));
+    showMarked();
+    drawCharts?.();
+  };
+  const boxes = types.map(([type]) => h("input", { type: "checkbox", onchange: (e) => mark([type], e.target.checked) }));
+  const everything = h("input", { type: "checkbox", onchange: (e) => mark(types.map(([type]) => type), e.target.checked) });
+  const showMarked = () => {
+    types.forEach(([type], i) => { boxes[i].checked = !view.hidden.has(type); });
+    everything.checked = boxes.every((box) => box.checked);
+    everything.indeterminate = !everything.checked && boxes.some((box) => box.checked);
+  };
+  showMarked();
   return h("div", { class: "filters sticky" },
     h("strong", { class: "range" }, from === to ? medium(from) : `${from.slice(0, 4) === to.slice(0, 4) ? short(from) : medium(from)} – ${medium(to)}`),
     menu,
     h("details", { class: "menu" }, h("summary", {}, icon("filter"), "Event markers", icon("chevron-down")),
-      h("div", {}, Object.entries(TYPES).map(([type, t]) => h("label", {}, h("input", {
-        type: "checkbox", checked: !view.hidden.has(type),
-        onchange: (e) => {
-          view.hidden[e.target.checked ? "delete" : "add"](type);
-          localStorage.setItem("hiddenEvents", JSON.stringify([...view.hidden]));
-          drawCharts?.();
-        },
-      }), typeIcon(type), t.label)))));
+      h("div", {}, h("label", { class: "all" }, everything, "All events"), types.map(([type, t], i) => h("label", {}, boxes[i], typeIcon(type), t.label)))));
 }
 // Menus close when you click elsewhere or press Escape.
 document.addEventListener("click", (e) => {
@@ -409,11 +519,11 @@ function grouped(rows, about) {
 // { id, ids (its maps), isAbout (which events belong to it), notice }
 function chartCards(rows, about) {
   const box = h("div", { class: "charts" });
-  const draw = () => {
+  const draw = (animate) => {
     const data = grouped(rows, about), per = grouping();
     const pick = (key, extra) => data.map((d) => ({ ...d, average: undefined, value: d[key], ...extra?.(d) }));
-    const card = (title, hints, content, wide) => h("section", { class: wide ? "card wide" : "card" },
-      h("h2", {}, title), [hints].flat().filter(Boolean).map((hint) => h("p", { class: "hint" }, hint)), content);
+    const card = (title, hints, content, wide, total) => h("section", { class: wide ? "card wide" : "card" },
+      h("div", { class: "card-head" }, h("h2", {}, title), total), [hints].flat().filter(Boolean).map((hint) => h("p", { class: "hint" }, hint)), content);
     const notice = about ? about.notice : trackingNotice();
     // Which maps the votes of a bar came from. Made when it's hovered; on a map's own page there's nothing to split up.
     const breakdown = (d, key) => (about?.ids.length === 1 ? undefined : () => {
@@ -428,25 +538,29 @@ function chartCards(rows, about) {
         !result.whole && h("div", { class: "dim" }, `Per map only since ${medium(trackedSince(about?.ids))}`),
       ].filter(Boolean);
     });
+    const gained = (key, name, what) => {
+      const n = sumOf(data, key);
+      return n != null && totals([{ name, n, format: signed, extra: compareVotes(rows, key, what) }]);
+    };
     const hasAverage = data.some((d) => d.average != null);
     box.replaceChildren(
       card(`Upvotes gained per ${per}`,
         notice,
         chart(pick("dUp", (d) => ({ average: d.average, maps: breakdown(d, "up") })), {
-          kind: "bar", color: "--up", format: hasAverage ? one : int, name: "Upvotes gained", averageName: hasAverage && "average over the last 7 days",
-        }), true),
+          kind: "bar", color: "--up", format: hasAverage ? one : int, name: "Upvotes gained", averageName: hasAverage && "average over the last 7 days", animate,
+        }), true, gained("dUp", "Upvotes gained", "upvotes")),
       card(`Downvotes gained per ${per}`, notice, chart(pick("dDown", (d) => ({ maps: breakdown(d, "down") })), {
-        kind: "bar", color: "--down", format: int, name: "Downvotes gained",
-      })),
+        kind: "bar", color: "--down", format: int, name: "Downvotes gained", animate,
+      }), false, gained("dDown", "Downvotes gained", "downvotes")),
       card(about?.ids.length === 1 ? "Rating" : "Average rating", null,
-        chart(pick("score"), { kind: "line", color: "--score", format: percent, name: "Rating", integers: false })),
-      playsCard(data, per, about?.ids),
-      card("Total upvotes", null, chart(pick("up"), { kind: "line", color: "--up", format: int, name: "Upvotes in total" })),
-      card("Total downvotes", null, chart(pick("down"), { kind: "line", color: "--down", format: int, name: "Downvotes in total" })),
+        chart(pick("score"), { kind: "line", color: "--score", format: percent, name: "Rating", integers: false, animate })),
+      playsCard(per, about, animate),
+      card("Total upvotes", null, chart(pick("up"), { kind: "line", color: "--up", format: int, name: "Upvotes in total", animate })),
+      card("Total downvotes", null, chart(pick("down"), { kind: "line", color: "--down", format: int, name: "Downvotes in total", animate })),
     );
   };
-  drawCharts = draw;
-  draw();
+  drawCharts = () => draw(false);
+  draw(true);
   return box;
 }
 
@@ -810,9 +924,7 @@ function overview() {
     return days ? rows.reduce((n, r) => n + r.dUp, 0) / days : 0;
   };
   const week = average(full.slice(-7)), before = average(full.slice(-14, -7));
-  const pace = average(full.slice(-90));
-  const goal = (Math.floor(now.up / 10000) + 1) * 10000;
-  const eta = pace > 0 ? Math.ceil((goal - now.up) / pace) : null;
+  const plays = playsIn(firstDay(), today());
 
   const { from, to } = range();
   const result = mapGains(from, to);
@@ -826,7 +938,7 @@ function overview() {
       tile("Average rating", percent(now.score), `${Object.values(db.maps).filter((m) => !m.removed).length} maps`, "c-score"),
       tile("Upvotes per day, last 7 days", one(week), `${one(before)} the 7 days before`, "c-pace"),
       playsTile(),
-      tile(`Until ${int(goal)} upvotes`, eta == null ? "–" : `${int(eta)} days`, eta == null ? null : `${medium(addDays(today(), eta))}, at ${one(pace)} per day (last 90 days)`, "c-goal")),
+      plays && tile("Plays", int(plays.fresh), "On ScoreSaber and BeatLeader", "c-plays")),
     filters(),
     chartCards(series),
     h("div", { class: "charts" },
@@ -845,31 +957,44 @@ function dayPage(date = today()) {
   const events = db.allEvents.filter((e) => e.date === date);
   const result = db.daily[date] ? mapGains(date, date) : null;
   const plays = playsIn(date, date);
+  const playsTiles = plays && [
+    tile("New plays", int(plays.fresh), plays.days > 1 ? `Covers ${plays.days} days` : !plays.exact && "Not fully accurate", "c-plays"),
+    plays.exact && tile("Improved scores", int(plays.improved), "On BeatLeader", "c-pace"),
+  ].filter(Boolean);
   const go = (d) => { location.hash = `#/day/${d}`; };
-  const first = series[0].date;
+  const first = firstDay();
 
   let perMap;
   if (!result) {
-    perMap = h("p", { class: "empty" }, date < db.trackedDates[0]
-      ? `Map-specific tracking started on ${medium(trackedSince())}. For earlier days only the totals are known.`
-      : "There is no snapshot for this day.");
+    // Votes per map aren't known here, but plays can be.
+    const played = plays && !plays.exact ? [...plays.perMap].map(([id, p]) => ({ map: mapOf(id), n: p.fresh })).filter((x) => x.map && x.n) : [];
+    const early = date < db.trackedDates[0];
+    perMap = [
+      h("p", { class: played.length ? "hint" : "empty" }, early
+        ? `Map-specific tracking started on ${medium(trackedSince())}. For earlier days only ${plays ? "the new plays per map are" : "the totals are"} known.`
+        : "There is no snapshot for this day."),
+      played.length > 0 && table([
+        { name: "Map", value: (r) => r.map.song, cell: (r) => mapLink(r.map) },
+        { name: "New plays", value: (r) => r.n, cell: (r) => int(r.n), num: true },
+      ], played, { sort: 1 }),
+    ].filter(Boolean);
   } else {
     const rows = Object.entries(db.daily[date]).filter(([id]) => db.maps[id]).map(([id, v]) => ({
       map: db.maps[id], up: v[0], down: v[1], score: v[2], ...(result.whole && { dUp: result.gains.get(id).up, dDown: result.gains.get(id).down }), plays: plays?.perMap.get(id),
     }));
     const box = h("div");
     const draw = (all) => {
-      const shown = all ? rows : rows.filter((r) => r.dUp || r.dDown || r.plays?.fresh || r.plays?.improved);
+      const shown = all ? rows : rows.filter((r) => r.dUp || r.dDown || r.plays?.total);
       box.replaceChildren(shown.length ? table([
         { name: "Map", value: (r) => r.map.song, cell: (r) => mapLink(r.map) },
         { name: "Upvotes gained", value: (r) => r.dUp, cell: (r) => signed(r.dUp), num: true },
         { name: "Downvotes gained", value: (r) => r.dDown, cell: (r) => signed(r.dDown), num: true },
         plays && { name: "New plays", value: (r) => r.plays?.fresh, cell: (r) => (r.plays ? int(r.plays.fresh) : "–"), num: true },
-        plays && { name: "Improved scores", value: (r) => r.plays?.improved, cell: (r) => (r.plays ? int(r.plays.improved) : "–"), num: true },
+        plays?.exact && { name: "Improved scores", value: (r) => r.plays?.improved, cell: (r) => (r.plays ? int(r.plays.improved) : "–"), num: true },
         { name: "Upvotes", value: (r) => r.up, cell: (r) => int(r.up), num: true },
         { name: "Downvotes", value: (r) => r.down, cell: (r) => int(r.down), num: true },
         { name: "Rating", value: (r) => r.score, cell: (r) => percent(r.score), num: true },
-      ].filter(Boolean), shown, { sort: result.whole ? 1 : plays ? 5 : 3 }) : h("p", { class: "empty" }, plays ? "No map got votes or plays." : "No map gained or lost votes."));
+      ].filter(Boolean), shown, { sort: result.whole ? 1 : plays?.exact ? 5 : plays ? 4 : 3 }) : h("p", { class: "empty" }, plays ? "No map got votes or plays." : "No map gained or lost votes."));
     };
     draw(!result.whole);
     perMap = [
@@ -890,10 +1015,10 @@ function dayPage(date = today()) {
     row ? h("div", { class: "tiles" },
       tile("Upvotes gained", signed(row.dUp), row.partial ? "Still counting" : row.span > 1 ? `Covers ${row.span} days, a snapshot was missed` : null, "c-up"),
       tile("Downvotes gained", signed(row.dDown), null, "c-down"),
-      plays && tile("New plays", int(plays.fresh), plays.days > 1 ? `Covers ${plays.days} days` : null, "c-plays"),
-      plays && tile("Improved scores", int(plays.improved), "On BeatLeader", "c-goal"),
+      ...(playsTiles ?? []),
       tile("Upvotes", int(row.up), null, "c-up"), tile("Downvotes", int(row.down), null, "c-down"), tile("Average rating", percent(row.score), null, "c-score"))
-      : h("p", { class: "empty" }, "There are no totals for this day."),
+      : h("p", { class: "empty" }, "The votes of this day aren't known."),
+    !row && plays && h("div", { class: "tiles" }, playsTiles),
     !plays && date === today() && h("p", { class: "hint" }, "The plays of today are counted after midnight."),
     h("section", { class: "card" }, h("div", { class: "title" }, h("h2", {}, "Events"),
       getToken() && h("button", { class: "primary", onclick: () => editEvent({ date }) }, icon("plus"), "Add event")),
@@ -922,12 +1047,12 @@ function mapsPage() {
   // Leave a period blank until there is a snapshot from before it.
   const gain = (days) => { const r = mapGains(addDays(today(), 1 - days), today()); return r?.whole ? r.gains : null; };
   const recent = [1, 7, 30].map(gain);
-  const played = [1, 7, 30].map((days) => recentPlays(days));
+  const played = [1, 7, 30].map((days) => recentPlays(days)), improved = recentPlays(30, true);
   const rows = Object.values(db.maps).filter((m) => latestOf(m.id)).map((map) => {
     const [up, down, score, reviews] = db.daily[latestOf(map.id)][map.id];
     return { map, up, down, score, reviews, gains: recent.map((g) => g?.get(map.id)?.up),
       // A map without any plays in a counted period has none, but not if the map itself isn't counted yet.
-      plays: played.map((p) => p?.perMap.get(map.id)), date: localDate(new Date(map.uploaded)) };
+      plays: played.map((p) => p?.perMap.get(map.id)?.fresh), improved: improved?.perMap.get(map.id)?.improved, date: localDate(new Date(map.uploaded)) };
   });
   const columns = [
     { name: "Map", value: (r) => r.map.song, cell: (r) => mapLink(r.map) },
@@ -938,10 +1063,10 @@ function mapsPage() {
     { name: "Today", value: (r) => r.gains[0], cell: (r) => signed(r.gains[0]), num: true },
     { name: "7 days", value: (r) => r.gains[1], cell: (r) => signed(r.gains[1]), num: true },
     { name: "30 days", value: (r) => r.gains[2], cell: (r) => signed(r.gains[2]), num: true },
-    { name: "Plays yesterday", value: (r) => r.plays[0]?.fresh, cell: (r) => (r.plays[0] ? int(r.plays[0].fresh) : "–"), num: true },
-    { name: "Plays 7 days", value: (r) => r.plays[1]?.fresh, cell: (r) => (r.plays[1] ? int(r.plays[1].fresh) : "–"), num: true },
-    { name: "Plays 30 days", value: (r) => r.plays[2]?.fresh, cell: (r) => (r.plays[2] ? int(r.plays[2].fresh) : "–"), num: true },
-    { name: "Improved 30 days", value: (r) => r.plays[2]?.improved, cell: (r) => (r.plays[2] ? int(r.plays[2].improved) : "–"), num: true },
+    { name: "New plays yesterday", value: (r) => r.plays[0], cell: (r) => (r.plays[0] == null ? "–" : int(r.plays[0])), num: true },
+    { name: "New plays 7 days", value: (r) => r.plays[1], cell: (r) => (r.plays[1] == null ? "–" : int(r.plays[1])), num: true },
+    { name: "New plays 30 days", value: (r) => r.plays[2], cell: (r) => (r.plays[2] == null ? "–" : int(r.plays[2])), num: true },
+    { name: "Improved 30 days", value: (r) => r.improved, cell: (r) => (r.improved == null ? "–" : int(r.improved)), num: true },
     { name: "Reviews", value: (r) => r.reviews, cell: (r) => int(r.reviews), num: true },
     { name: "Status", value: (r) => statusOf(r.map).join(", "), cell: (r) => statusOf(r.map).join(", ") },
   ];
@@ -955,16 +1080,17 @@ function mapsPage() {
     "7 days": ["Most upvotes in 7 days", "Fewest upvotes in 7 days"],
     "30 days": ["Most upvotes in 30 days", "Fewest upvotes in 30 days"],
     // Only what can be sorted by already
-    ...(played[0] && { "Plays yesterday": ["Most new plays yesterday", "Fewest new plays yesterday"] }),
-    ...(played[1] && { "Plays 7 days": ["Most new plays in 7 days", "Fewest new plays in 7 days"] }),
-    ...(played[2] && { "Plays 30 days": ["Most new plays in 30 days", "Fewest new plays in 30 days"], "Improved 30 days": ["Most improved scores in 30 days", "Fewest improved scores in 30 days"] }),
+    ...(played[0] && { "New plays yesterday": ["Most new plays yesterday", "Fewest new plays yesterday"] }),
+    ...(played[1] && { "New plays 7 days": ["Most new plays in 7 days", "Fewest new plays in 7 days"] }),
+    ...(played[2] && { "New plays 30 days": ["Most new plays in 30 days", "Fewest new plays in 30 days"] }),
+    ...(improved && { "Improved 30 days": ["Most improved scores in 30 days", "Fewest improved scores in 30 days"] }),
   };
   // What a card shows when sorting by plays, instead of the gained votes.
   const playsLabel = {
-    "Plays yesterday": (r) => count(r.plays[0]?.fresh ?? 0, "new play yesterday", "new plays yesterday"),
-    "Plays 7 days": (r) => `${count(r.plays[1]?.fresh ?? 0, "new play", "new plays")} in 7 days`,
-    "Plays 30 days": (r) => `${count(r.plays[2]?.fresh ?? 0, "new play", "new plays")} in 30 days`,
-    "Improved 30 days": (r) => `${count(r.plays[2]?.improved ?? 0, "improved score", "improved scores")} in 30 days`,
+    "New plays yesterday": (r) => count(r.plays[0] ?? 0, "new play yesterday", "new plays yesterday"),
+    "New plays 7 days": (r) => `${count(r.plays[1] ?? 0, "new play", "new plays")} in 7 days`,
+    "New plays 30 days": (r) => `${count(r.plays[2] ?? 0, "new play", "new plays")} in 30 days`,
+    "Improved 30 days": (r) => `${count(r.improved ?? 0, "improved score", "improved scores")} in 30 days`,
   };
   if (!sorts[maps.sort]) maps.sort = "Uploaded";
   const box = h("div");
@@ -1082,7 +1208,7 @@ function mapPage(id) {
       h("a", { href: `https://beatsaver.com/maps/${encodeURIComponent(id)}`, target: "_blank", rel: "noopener" }, "Open on BeatSaver ", icon("external-link-alt"))))),
     h("div", { class: "tiles" },
       tile("Upvotes", int(now.up), now.dUp == null ? null : `${signed(now.dUp)} ${now.partial ? "today so far" : `on ${short(now.date)}`}`, "c-up"),
-      tile("Downvotes", int(now.down), null, "c-down"), tile("Rating", percent(now.score), null, "c-score"), playsTile([id]), tile("Reviews", int(now.reviews), null, "c-pace")),
+      tile("Downvotes", int(now.down), null, "c-down"), tile("Rating", percent(now.score), null, "c-score"), playsTile([id]), tile("Reviews", int(now.reviews), null, "c-total")),
     filters(),
     chartCards(rows, { id, ids: [id], isAbout, notice: trackingNotice([id]) }),
     scoresCard(id),
@@ -1153,7 +1279,7 @@ function packPage(id) {
       tile("Downvotes", int(now.down), null, "c-down"),
       tile("Average rating", percent(now.score), null, "c-score"),
       playsTile(pack.maps),
-      tile("Maps", int(maps.length), mine.length === maps.length ? "All uploaded by you" : `${mine.length} uploaded by you, with ${int(mine.reduce((n, m) => n + m.up, 0))} upvotes`, "c-pace")),
+      tile("Maps", int(maps.length), mine.length === maps.length ? "All uploaded by you" : `${mine.length} uploaded by you, with ${int(mine.reduce((n, m) => n + m.up, 0))} upvotes`, "c-total")),
     pendingNote,
     filters(),
     chartCards(rows, { id, ids: pack.maps, isAbout, notice }),

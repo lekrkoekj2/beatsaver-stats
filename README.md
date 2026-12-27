@@ -15,6 +15,7 @@ lose the day. After midnight, [collect-plays.mjs](collect-plays.mjs) also counts
 | `pack-maps.json`, `pack-daily/` | The same as `maps.json` and `daily/`, for maps by others in my packs. They don't count towards my totals. |
 | `planned-packs.json` | Packs made on the site before their playlist is public: their maps, and later the playlist they became. |
 | `plays/YYYY-MM.json` | Per day and map: `[new on both sites, new only on BeatLeader, new only on ScoreSaber, improved, ScoreSaber total, BeatLeader total]`. |
+| `plays-estimated.json` | Per map: the new plays per day before the exact counting started, with each player's latest score as their new play, and how many of those were on both sites or only on ScoreSaber. From a one-time run of [import-plays.mjs](import-plays.mjs). |
 | `play-boards.json` | The last known number of scores per difficulty, to compare with the next day. |
 | `auto-events.json` | Rankings, new versions and removals noticed by the collector. |
 | `events.json` | Events added by hand on the site. |

@@ -16,12 +16,56 @@ function showTip(content, x, y) {
   tip.hidden = false;
   moveTip(x, y);
 }
+// The same tooltip for something outside a chart. lines: strings or elements, the first one stands out.
+export function withTip(el, lines) {
+  const content = () => lines.filter(Boolean).map((line, i) => h("div", { class: i ? "dim" : null }, line));
+  el.addEventListener("pointerenter", (e) => showTip(content(), e.clientX, e.clientY));
+  el.addEventListener("pointermove", (e) => moveTip(e.clientX, e.clientY));
+  el.addEventListener("pointerleave", hideTip);
+  el.addEventListener("focus", () => { const b = el.getBoundingClientRect(); showTip(content(), b.right, b.top + b.height / 2); });
+  el.addEventListener("blur", hideTip);
+  return el;
+}
 function moveTip(x, y) {
   const { width, height } = tip.getBoundingClientRect();
   const left = x + 14 + width > innerWidth - 8 ? x - width - 14 : x + 14;
   tip.style.left = `${Math.max(8, left)}px`;
   tip.style.top = `${Math.min(Math.max(8, y - height / 2), innerHeight - height - 8)}px`;
 }
+
+// Animations wait until their element is on screen, so charts further down don't play unseen.
+const waiting = new WeakMap();
+const seen = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting) continue;
+    seen.unobserve(target);
+    waiting.get(target)?.();
+  }
+}, { threshold: 0.3 });
+function whenSeen(el, run) { waiting.set(el, run); seen.observe(el); }
+
+// A number that counts from one value to another once it's on screen. onStep gets every number it shows.
+export function counter(from, to, format, onStep) {
+  const el = h("strong", {}, format(to));
+  onStep?.(to);
+  if (from === to || matchMedia("(prefers-reduced-motion: reduce)").matches) return el;
+  el.textContent = format(from);
+  onStep?.(from);
+  whenSeen(el, () => {
+    let start;
+    const step = (now) => {
+      const t = Math.min(1, (now - (start ??= now)) / 1000);
+      const value = t < 1 ? Math.round(from + (to - from) * (1 - (1 - t) ** 3)) : to;
+      el.textContent = format(value);
+      onStep?.(value);
+      if (t < 1 && el.isConnected) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  return el;
+}
+
+const SWEEP = 600; // ms between the first and the last bar starting to grow
 
 function ticks(min, max, count, integers) {
   const raw = (max - min) / count || 1;
@@ -34,11 +78,11 @@ function ticks(min, max, count, integers) {
 }
 
 /**
- * points: [{ label, short, value (null = unknown), top (the part of a bar that's stacked on top), lines (replaces the value in the tooltip),
+ * points: [{ label, short, value (null = unknown), parts (what a bar is made of, from the bottom up: [{ n, color }]), lines (replaces the value in the tooltip),
  *   partial, average, events: [{icon, title}], notes: [string], onClick }]
- * options: { kind: "bar" | "line", color: css var name, topColor, format, name, integers, averageName }
+ * options: { kind: "bar" | "line", color: css var name, format, name, integers, averageName, animate (draw it in) }
  */
-export function chart(points, { kind, color, topColor, format, name, integers = true, averageName }) {
+export function chart(points, { kind, color, format, name, integers = true, averageName, animate = false }) {
   const box = h("div", { class: "plot" });
   const values = points.flatMap((p) => [p.value, p.average]).filter((v) => v != null);
   if (!values.length) {
@@ -46,7 +90,7 @@ export function chart(points, { kind, color, topColor, format, name, integers = 
     return box;
   }
   const height = 240, top = 26, bottom = 24;
-  let selected = -1;
+  let selected = -1, entering = animate;
 
   function draw(width) {
     let lo = Math.min(...values), hi = Math.max(...values);
@@ -75,6 +119,7 @@ export function chart(points, { kind, color, topColor, format, name, integers = 
 
     const hair = s("line", { y1: top - 4, y2: height - bottom, class: "hair", visibility: "hidden" });
     const marks = [];
+    const delay = (i) => `${Math.round((i / points.length) * SWEEP)}ms`;
     if (kind === "bar") {
       const w = Math.min(24, Math.max(1, band - (band > 4 ? 2 : band * 0.25)));
       points.forEach((p, i) => {
@@ -86,13 +131,22 @@ export function chart(points, { kind, color, topColor, format, name, integers = 
         };
         marks[i] = s("g", { class: p.partial ? "bar partial" : "bar" });
         marks[i].style.fill = `var(${color})`;
-        const below = p.value - (p.top ?? 0);
-        if (p.top) {
-          const upper = bar(below ? Math.max(y(p.value) + 1, y(below) - 1) : y(0), y(p.value)); // a small gap between the parts
-          upper.style.fill = `var(${topColor})`;
-          marks[i].append(upper);
-          if (below) marks[i].append(s("rect", { x: x0, y: y(below) + 1, width: w, height: Math.max(1, y(0) - y(below) - 1) }));
-        } else marks[i].append(bar(y(0), y(p.value)));
+        const parts = (p.parts ?? []).filter((part) => part.n > 0);
+        if (parts.length > 1) {
+          let sum = 0;
+          parts.forEach((part, k) => {
+            // Small gaps between the parts, and only the top one is rounded.
+            const y0 = y(sum) - (k > 0 ? 1 : 0), y1 = y(sum += part.n) + (k < parts.length - 1 ? 1 : 0);
+            const piece = k === parts.length - 1 ? bar(Math.max(y0, y1 + 1), y1) : s("rect", { x: x0, y: Math.min(y1, y0 - 1), width: w, height: Math.max(1, y0 - y1) });
+            piece.style.fill = `var(${part.color})`;
+            marks[i].append(piece);
+          });
+        } else {
+          if (parts.length) marks[i].style.fill = `var(${parts[0].color})`;
+          marks[i].append(bar(y(0), y(p.value)));
+        }
+        marks[i].style.transformOrigin = `0 ${y(0)}px`; // grows up from the zero line
+        marks[i].style.animationDelay = delay(i);
         svg.append(marks[i]);
       });
     }
@@ -105,42 +159,49 @@ export function chart(points, { kind, color, topColor, format, name, integers = 
       });
       return d;
     };
-    if (averageName) svg.append(s("path", { d: path("average"), class: "average" }));
+    if (averageName) svg.append(s("path", { d: path("average"), class: "average draw" }));
     svg.append(hair);
     let dot;
     if (kind === "line") {
-      const line = s("path", { d: path("value"), class: "line" });
+      const line = s("path", { d: path("value"), class: "line draw" });
       line.style.stroke = `var(${color})`;
       dot = s("circle", { r: 5, class: "dot" });
+      const holder = s("g", { class: "dot-in" });
+      holder.append(dot);
       dot.style.fill = `var(${color})`;
-      svg.append(line, dot);
+      svg.append(line, holder);
     }
     const restDot = () => {
       if (!dot) return;
       const last = points.findLastIndex((p) => p.value != null);
       dot.setAttribute("cx", x(last)); dot.setAttribute("cy", y(points[last].value));
+      dot.classList.toggle("live", !!points[last].partial); // still counting
     };
     restDot();
     points.forEach((p, i) => {
       if (!p.events?.length) return;
       const mark = p.events[0].icon();
+      const holder = s("g", { class: "marker" });
+      holder.style.animationDelay = delay(i);
       const size = band >= 9 ? 13 : 8; // icons when there's room, dots of the same color when there isn't
-      if (size === 8) svg.append(s("circle", { cx: x(i), cy: top - 11, r: 3, class: mark.getAttribute("class") }));
+      if (size === 8) holder.append(s("circle", { cx: x(i), cy: top - 11, r: 3, class: mark.getAttribute("class") }));
       else {
         for (const [k, v] of Object.entries({ x: x(i) - size / 2, y: top - 19, width: size, height: size })) mark.setAttribute(k, v);
-        svg.append(mark);
+        holder.append(mark);
       }
+      svg.append(holder);
     });
 
     const select = (i, cx, cy) => {
       if (i >= 0 && i === selected && cx != null) return moveTip(cx, cy);
       if (selected >= 0) marks[selected]?.classList.remove("on");
       selected = i;
+      svg.classList.toggle("picking", !!marks[i]);
       if (i < 0) { hair.setAttribute("visibility", "hidden"); restDot(); hideTip(); return; }
       const p = points[i];
       marks[i]?.classList.add("on");
       hair.setAttribute("x1", x(i)); hair.setAttribute("x2", x(i)); hair.setAttribute("visibility", "visible");
-      if (dot && p.value != null) { dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(p.value)); }
+      if (dot && p.value != null) { dot.classList.remove("live"); dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(p.value)); }
       const rect = svg.getBoundingClientRect();
       const maps = p.maps?.();
       showTip([
@@ -171,6 +232,14 @@ export function chart(points, { kind, color, topColor, format, name, integers = 
     });
     if (points[0].onClick) svg.classList.add("clickable");
     box.replaceChildren(svg);
+    if (entering) {
+      svg.classList.add("enter");
+      whenSeen(svg, () => {
+        svg.classList.add("go");
+        // Resizing before this is over starts it again, after that the chart just redraws.
+        setTimeout(() => { if (svg.isConnected) { entering = false; svg.classList.remove("enter", "go"); } }, SWEEP + 700);
+      });
+    }
   }
 
   let drawn = 0;
