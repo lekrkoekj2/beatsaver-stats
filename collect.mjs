@@ -2,43 +2,13 @@
 // No dependencies: runs with `node collect.mjs` (or `deno run -A collect.mjs`).
 // Safe to run as often as you like: each run overwrites the snapshot of the current day,
 // so a day's final numbers are those of its last run.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { get as fetchJson, has, localDate, read, write } from "./lib.mjs";
 
 const USER_ID = 4285738; // Lekrkoekj
-const TIME_ZONE = "Europe/Amsterdam";
 const GRACE_MS = 60 * 60 * 1000; // a run in the first hour after midnight still closes off the previous day
 const API = "https://api.beatsaver.com";
 
-const root = new URL("./data/", import.meta.url);
-const read = (name, fallback) => {
-  const url = new URL(name, root);
-  return existsSync(url) ? JSON.parse(readFileSync(url, "utf8")) : fallback;
-};
-// One entry per line, so git diffs stay small and readable.
-const write = (name, value) => {
-  const isArray = Array.isArray(value);
-  const lines = isArray
-    ? value.map((v) => JSON.stringify(v))
-    : Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`);
-  const [open, close] = isArray ? "[]" : "{}";
-  writeFileSync(new URL(name, root), `${open}\n${lines.join(",\n")}\n${close}\n`);
-};
-
-async function get(path, api = API) {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const res = await fetch(api + path, {
-        headers: { "User-Agent": "beatsaver-stats-tracker" },
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.json();
-    } catch (err) {
-      if (attempt === 5) throw new Error(`${path} failed after ${attempt} attempts: ${err.message}`);
-      await new Promise((r) => setTimeout(r, 2 ** attempt * 1000));
-    }
-  }
-}
+const get = (path, api = API) => fetchJson(api + path);
 
 // BeatSaver doesn't say when a map got ranked, BeatLeader does. Nice to have, so it never fails the run.
 async function getRankedDate(hash) {
@@ -91,7 +61,7 @@ async function getPlaylistMaps(id) {
 }
 
 const now = new Date();
-const day = new Intl.DateTimeFormat("sv-SE", { timeZone: TIME_ZONE }).format(new Date(now.getTime() - GRACE_MS));
+const day = localDate(now.getTime() - GRACE_MS);
 
 const profile = (await get(`/users/id/${USER_ID}`)).stats;
 let fetched = await getAllMaps();
@@ -128,6 +98,7 @@ async function describe(map, before) {
     curatedAt: map.curatedAt ?? null,
     cover: latest?.coverURL ?? before?.cover ?? null,
     hash: latest?.hash ?? before?.hash ?? null,
+    diffs: latest?.diffs?.map((d) => `${d.characteristic} ${d.difficulty}`) ?? before?.diffs ?? [],
     tags: map.tags ?? [],
     ssRanked: !!map.ranked,
     ssQualified: !!map.qualified,
@@ -213,7 +184,6 @@ totals[day] = {
 
 const month = day.slice(0, 7);
 const addDay = (folder, value) => {
-  mkdirSync(new URL(`${folder}/`, root), { recursive: true });
   const file = `${folder}/${month}.json`;
   const days = read(file, {});
   write(file, Object.keys(value).length ? { ...days, [day]: value } : days);
@@ -225,6 +195,6 @@ write("pack-maps.json", packMaps);
 write("maps.json", known);
 write("auto-events.json", autoEvents);
 write("totals.json", totals);
-for (const name of ["events.json", "planned-packs.json"]) if (!existsSync(new URL(name, root))) write(name, []);
+for (const name of ["events.json", "planned-packs.json"]) if (!has(name)) write(name, []);
 
 console.log(`${day}: ${profile.totalUpvotes} up, ${profile.totalDownvotes} down, ${fetched.size} maps, ${Object.keys(packSnapshot).length} by others in packs`);

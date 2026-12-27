@@ -55,7 +55,9 @@ export async function load() {
   // Days with a map count come from the collector, which also stores every map in a file per month.
   const months = [...new Set(Object.keys(totals).filter((d) => totals[d].maps != null).map((d) => d.slice(0, 7)))].sort();
   const readDays = async (folder) => Object.assign({}, ...await Promise.all(months.map((m) => read(`${folder}/${m}`))));
-  const [daily, packDaily] = await Promise.all([readDays("daily"), readDays("pack-daily")]);
+  // Plays are counted after a day is over, so the newest month may not have any yet.
+  const optional = (name) => read(name).catch(() => ({}));
+  const [daily, packDaily, boards, ...playMonths] = await Promise.all([readDays("daily"), readDays("pack-daily"), optional("play-boards"), ...months.map((m) => optional(`plays/${m}`))]);
   let events = publishedEvents, plans = publishedPlans;
   if (getToken()) {
     // The published site lags a minute or so behind something you saved, so ask GitHub directly.
@@ -68,7 +70,7 @@ export async function load() {
   try {
     for (let i = 0; i < waiting.length; i += 50) for (const map of await lookUp(waiting.slice(i, i + 50))) packMaps[map.id] = map;
   } catch (err) { console.warn("Couldn't look up new maps", err); }
-  return { totals, maps, daily, autoEvents, events, playlists, plans, packMaps, packDaily };
+  return { totals, maps, daily, autoEvents, events, playlists, plans, packMaps, packDaily, boards, plays: Object.assign({}, ...playMonths) };
 }
 
 // Applies `change` to the newest version of a list, so edits from another device are kept.

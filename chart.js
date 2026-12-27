@@ -34,10 +34,11 @@ function ticks(min, max, count, integers) {
 }
 
 /**
- * points: [{ label, short, value (null = unknown), partial, average, events: [{icon, title}], notes: [string], onClick }]
- * options: { kind: "bar" | "line", color: css var name, format, name, integers, averageName }
+ * points: [{ label, short, value (null = unknown), top (the part of a bar that's stacked on top), lines (replaces the value in the tooltip),
+ *   partial, average, events: [{icon, title}], notes: [string], onClick }]
+ * options: { kind: "bar" | "line", color: css var name, topColor, format, name, integers, averageName }
  */
-export function chart(points, { kind, color, format, name, integers = true, averageName }) {
+export function chart(points, { kind, color, topColor, format, name, integers = true, averageName }) {
   const box = h("div", { class: "plot" });
   const values = points.flatMap((p) => [p.value, p.average]).filter((v) => v != null);
   if (!values.length) {
@@ -78,13 +79,20 @@ export function chart(points, { kind, color, format, name, integers = true, aver
       const w = Math.min(24, Math.max(1, band - (band > 4 ? 2 : band * 0.25)));
       points.forEach((p, i) => {
         if (!p.value) return;
-        const y0 = y(0), y1 = y(p.value), len = Math.abs(y1 - y0), r = Math.min(4, w / 2, len), up = p.value > 0 ? 1 : -1;
-        const x0 = x(i) - w / 2;
-        marks[i] = s("path", {
-          d: `M${x0} ${y0}V${y1 + r * up}Q${x0} ${y1} ${x0 + r} ${y1}H${x0 + w - r}Q${x0 + w} ${y1} ${x0 + w} ${y1 + r * up}V${y0}Z`,
-          class: p.partial ? "bar partial" : "bar",
-        });
+        const x0 = x(i) - w / 2, up = p.value > 0 ? 1 : -1;
+        const bar = (y0, y1) => {
+          const len = Math.abs(y1 - y0), r = Math.min(4, w / 2, len);
+          return s("path", { d: `M${x0} ${y0}V${y1 + r * up}Q${x0} ${y1} ${x0 + r} ${y1}H${x0 + w - r}Q${x0 + w} ${y1} ${x0 + w} ${y1 + r * up}V${y0}Z` });
+        };
+        marks[i] = s("g", { class: p.partial ? "bar partial" : "bar" });
         marks[i].style.fill = `var(${color})`;
+        const below = p.value - (p.top ?? 0);
+        if (p.top) {
+          const upper = bar(below ? Math.max(y(p.value) + 1, y(below) - 1) : y(0), y(p.value)); // a small gap between the parts
+          upper.style.fill = `var(${topColor})`;
+          marks[i].append(upper);
+          if (below) marks[i].append(s("rect", { x: x0, y: y(below) + 1, width: w, height: Math.max(1, y(0) - y(below) - 1) }));
+        } else marks[i].append(bar(y(0), y(p.value)));
         svg.append(marks[i]);
       });
     }
@@ -137,7 +145,7 @@ export function chart(points, { kind, color, format, name, integers = true, aver
       const maps = p.maps?.();
       showTip([
         h("div", { class: "tip-date" }, p.label),
-        h("div", {}, h("strong", {}, p.value == null ? "–" : format(p.value)), ` ${name.toLowerCase()}`),
+        ...(p.lines ?? [h("div", {}, h("strong", {}, p.value == null ? "–" : format(p.value)), ` ${name.toLowerCase()}`)]),
         p.average != null && h("div", { class: "dim" }, `${format(p.average)} ${averageName}`),
         ...(p.notes ?? []).map((n) => h("div", { class: "dim" }, n)),
         maps?.length > 0 && h("div", { class: "tip-maps" }, maps),

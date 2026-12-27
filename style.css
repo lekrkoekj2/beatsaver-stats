@@ -36,6 +36,8 @@
   --up: var(--green);
   --down: var(--orange);
   --score: var(--purple);
+  --plays: var(--blue);
+  --improved: var(--yellow);
 
   --round-box: 10px;
   --round: 8px;
@@ -209,6 +211,7 @@ footer { font-size: 13px; }
 .c-score { --tile: var(--purple); }
 .c-pace { --tile: var(--turquoise); }
 .c-goal { --tile: var(--yellow); }
+.c-plays { --tile: var(--plays); }
 
 .votes { display: inline-flex; gap: 9px; white-space: nowrap; color: var(--soft); font-variant-numeric: tabular-nums; }
 .votes .icon { margin-right: 4px; font-size: .85em; vertical-align: -.05em; }
@@ -303,6 +306,10 @@ footer { font-size: 13px; }
 /* ---- Charts ---- */
 .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .wide { grid-column: 1 / -1; }
+/* What the colors of stacked bars mean */
+.legend { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 4px; font-size: 14px; color: var(--soft); }
+.legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 7px; border-radius: 3px; background: var(--plays); }
+.legend .improved::before { background: var(--improved); }
 .plot { min-height: 60px; margin-top: 8px; }
 .plot > svg { display: block; }
 .plot > svg.clickable { cursor: pointer; }

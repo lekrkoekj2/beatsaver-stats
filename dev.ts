@@ -27,7 +27,7 @@ Deno.serve({ port: 8123, hostname: "localhost" }, async (req) => {
   const match = pathname.match(/^\/api\/repos\/[^/]+\/[^/]+\/(.+)$/);
   if (match) return api(req, match[1]);
   const name = pathname === "/" ? "index.html" : pathname.slice(1);
-  if (!/^([\w-]+|data\/[\w-]+|data\/(?:pack-)?daily\/[\d-]+)\.(html|js|css|svg|json)$/.test(name)) return new Response("Not found", { status: 404 });
+  if (!/^([\w-]+|data\/[\w-]+|data\/(?:(?:pack-)?daily|plays)\/[\d-]+)\.(html|js|css|svg|json)$/.test(name)) return new Response("Not found", { status: 404 });
   try {
     return new Response(await Deno.readFile(new URL(name, site)), {
       headers: { "content-type": TYPES[name.split(".").at(-1)!], "cache-control": "no-store" },

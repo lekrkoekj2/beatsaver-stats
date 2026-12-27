@@ -18,7 +18,7 @@ permissions: {}
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -26,6 +26,9 @@ jobs:
         with:
           ref: main
       - run: node collect.mjs
+      - run: node collect-plays.mjs # only does something once a day, which takes a few minutes
+        timeout-minutes: 12
+        continue-on-error: true
       - name: Save the snapshot
         run: |
           git config user.name "github-actions[bot]"

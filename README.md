@@ -4,7 +4,7 @@ Collects the stats of my BeatSaver maps every day and shows them on a GitHub Pag
 
 [collect.yml](.github/workflows/collect.yml) runs [collect.mjs](collect.mjs) every 3 hours and just after midnight, then
 publishes the site. Each run overwrites the numbers of the current day (Amsterdam time), so a late or failed run doesn't
-lose the day. To take a snapshot right now: Actions → Collect and publish → Run workflow.
+lose the day. After midnight, [collect-plays.mjs](collect-plays.mjs) also counts the plays of the day before. To take a snapshot right now: Actions → Collect and publish → Run workflow.
 
 | File in `data/` | Contents |
 | --- | --- |
@@ -14,8 +14,20 @@ lose the day. To take a snapshot right now: Actions → Collect and publish → 
 | `packs.json` | My playlists. Packs are the curated ones, plus those with a "Pack release" event. |
 | `pack-maps.json`, `pack-daily/` | The same as `maps.json` and `daily/`, for maps by others in my packs. They don't count towards my totals. |
 | `planned-packs.json` | Packs made on the site before their playlist is public: their maps, and later the playlist they became. |
+| `plays/YYYY-MM.json` | Per day and map: `[new on both sites, new only on BeatLeader, new only on ScoreSaber, improved, ScoreSaber total, BeatLeader total]`. |
+| `play-boards.json` | The last known number of scores per difficulty, to compare with the next day. |
 | `auto-events.json` | Rankings, new versions and removals noticed by the collector. |
 | `events.json` | Events added by hand on the site. |
+
+## Plays
+
+A new play is a player's first score on a difficulty, on ScoreSaber or BeatLeader. Players on both sites count once. Improved scores
+come from BeatLeader only: ScoreSaber can't list scores by date, so finding them there would take thousands of requests every day.
+The rules are in [count-plays.mjs](count-plays.mjs). A counted day never changes. Known limits:
+
+- Some players have a different id on each site, and count twice if their name and time don't match either.
+- Scores that ScoreSaber removes can hide new ones from players who are only there.
+- After a late run, ScoreSaber-only scores from after midnight count for the day before.
 
 ## Adding events
 
