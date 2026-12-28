@@ -45,18 +45,37 @@ function recentScores(player) {
   if (!recentOf.has(player)) recentOf.set(player, ss(`/player/${player}/scores?limit=100&sort=recent&page=1`));
   return recentOf.get(player);
 }
+// ScoreSaber only searches for names of 3 to 32 characters.
+function searchable(name) {
+  const letters = [...(name ?? "").trim()];
+  while (letters.join("").length > 32) letters.pop();
+  const text = letters.join("").trim();
+  return text.length >= 3 ? text : null;
+}
 // When this player set their score on ScoreSaber, or null.
 async function timeOnSs(score, map, diff) {
   const player = String(score.playerId);
   const recent = await recentScores(player);
-  const hit = recent?.playerScores.find(({ leaderboard: l }) => l.songHash.toLowerCase() === map.hash.toLowerCase()
-    && l.difficulty.difficulty === LEVELS[diff[1]] && l.difficulty.gameMode === `Solo${diff[0]}`);
+  const here = ({ leaderboard: l }) => l.songHash.toLowerCase() === map.hash.toLowerCase()
+    && l.difficulty.difficulty === LEVELS[diff[1]] && l.difficulty.gameMode === `Solo${diff[0]}`;
+  const hit = recent?.playerScores.find(here);
   if (hit) return Date.parse(hit.score.timeSet);
   if (recent && recent.metadata.total <= 100) return null; // that was everything
   // It may be older. Some players also have another id there, those are recognized by their name and the time.
-  const name = score.player?.name;
-  if (!name) return null;
-  const found = await ss(`${ssBoard(map, diff)}&search=${encodeURIComponent(name)}`);
+  const name = score.player?.name, search = searchable(name);
+  if (!search) {
+    // Can't be searched for, so go through all scores of this player.
+    for (let page = 2; recent && page <= Math.ceil(recent.metadata.total / 100); page++) {
+      const older = (await ss(`/player/${player}/scores?limit=100&sort=recent&page=${page}`))?.playerScores.find(here);
+      if (older) return Date.parse(older.score.timeSet);
+    }
+    return null;
+  }
+  const found = await ss(`${ssBoard(map, diff)}&search=${encodeURIComponent(search)}`).catch((err) => {
+    if (!err.message.endsWith("HTTP 400")) throw err;
+    console.log(`::warning::ScoreSaber can't search for a player: ${err.message}`); // one player isn't worth losing the whole day
+    return null;
+  });
   const same = found?.scores?.find(({ leaderboardPlayerInfo: p, timeSet }) => String(p.id) === player
     || (p.name === name && Math.abs(Date.parse(timeSet) - score.timepost * 1000) < 10 * 60e3));
   return same ? Date.parse(same.timeSet) : null;

@@ -138,9 +138,18 @@ function preparePacks() {
 }
 
 function prepareEvents() {
-  const automatic = Object.values(db.maps).flatMap((map) => [
+  const ofMap = (map) => [
     { type: "upload", date: localDate(new Date(map.uploaded)), mapId: map.id, label: "Uploaded" },
     map.curatedAt && { type: "curated", date: localDate(new Date(map.curatedAt)), mapId: map.id, label: "Curated" },
+  ].filter(Boolean);
+  const automatic = [
+    ...Object.values(db.maps).flatMap(ofMap),
+    ...Object.values(db.packs).filter((p) => p.curatedAt).map((p) => ({ type: "curated", date: localDate(new Date(p.curatedAt)), packId: p.id, label: "Curated" })),
+  ];
+  // Maps by others only matter on the pages of packs they're in.
+  db.otherEvents = Object.values(db.packMaps).filter((map) => !db.maps[map.id]).flatMap((map) => [
+    ...ofMap(map),
+    map.blRankedAt && { type: "ranking", date: localDate(new Date(map.blRankedAt)), mapId: map.id, label: "Got ranked on BeatLeader" },
   ]).filter(Boolean);
   const changes = db.autoEvents.map(({ title, ...e }) => ({ ...e, label: title }));
   db.allEvents = [...automatic, ...changes, 
@@ -346,7 +355,7 @@ const latestOf = (id) => db.trackedDates.findLast((d) => numbersOf(d, id));
 const view = {
   preset: localStorage.getItem("range") ?? "90",
   group: localStorage.getItem("group") ?? "auto",
-  hidden: new Set(JSON.parse(localStorage.getItem("hiddenEvents") ?? '["curated","update"]')),
+  hidden: new Set(JSON.parse(localStorage.getItem("hiddenEvents") ?? '["update"]')),
   from: null,
   to: null,
 };
@@ -477,9 +486,12 @@ function groupEnd(start, group) {
   return addDays(groupStart(addDays(start, 31), "month"), -1);
 }
 
+const MARKER_ORDER = ["pack", "award", "feature", "ranking", "upload", "curated", "update", "other"];
 function grouped(rows, about) {
   const { from, to } = range(), group = grouping();
-  const events = db.allEvents.filter((e) => !view.hidden.has(e.type) && (!about || about.isAbout(e)));
+  // A marker shows the icon of the first event: those of the pack itself go first on its page, then the most special ones.
+  const rank = (e) => (about && e.packId === about.id ? 0 : 10) + MARKER_ORDER.indexOf(e.type);
+  const events = (about?.events ?? db.allEvents).filter((e) => !view.hidden.has(e.type)).sort((a, b) => rank(a) - rank(b));
   const groups = new Map();
   rows.forEach((row, i) => {
     if (row.date < from || row.date > to) return;
@@ -516,7 +528,7 @@ function grouped(rows, about) {
 }
 
 // about: which map or pack the rows belong to, or nothing for the whole profile:
-// { id, ids (its maps), isAbout (which events belong to it), notice }
+// { id, ids (its maps), events (that belong to it), notice }
 function chartCards(rows, about) {
   const box = h("div", { class: "charts" });
   const draw = (animate) => {
@@ -628,6 +640,14 @@ function eventItem(event, { withDate = true, onPageOf } = {}) {
       event.note && h("div", { class: "dim" }, event.note)),
     withDate && h("a", { class: "dim date", href: `#/day/${event.date}` }, medium(event.date)),
     event.manual && getToken() && h("button", { class: "quiet", onclick: () => editEvent(event) }, icon("pen"), "Edit"));
+}
+
+// Starts with the first ten, the rest is one click away.
+function longList(items) {
+  const list = h("ul", { class: "list" }, items.slice(0, 10));
+  if (items.length <= 12) { list.append(...items.slice(10)); return list; }
+  const more = h("button", { type: "button", onclick: () => { list.append(...items.slice(10)); more.remove(); } }, `Show all ${items.length} events`);
+  return h("div", { class: "longlist" }, list, more);
 }
 
 // A dropdown in the style of the other menus. options: [{ value, text, type (for its icon) }]
@@ -1210,7 +1230,7 @@ function mapPage(id) {
       tile("Upvotes", int(now.up), now.dUp == null ? null : `${signed(now.dUp)} ${now.partial ? "today so far" : `on ${short(now.date)}`}`, "c-up"),
       tile("Downvotes", int(now.down), null, "c-down"), tile("Rating", percent(now.score), null, "c-score"), playsTile([id]), tile("Reviews", int(now.reviews), null, "c-total")),
     filters(),
-    chartCards(rows, { id, ids: [id], isAbout, notice: trackingNotice([id]) }),
+    chartCards(rows, { id, ids: [id], events, notice: trackingNotice([id]) }),
     scoresCard(id),
     h("section", { class: "card" }, h("h2", {}, "Events related to this map"), events.length ? h("ul", { class: "list" }, events.map((e) => eventItem(e, { onPageOf: id }))) : h("p", { class: "empty" }, "No events yet.")),
   ];
@@ -1246,8 +1266,9 @@ function packPage(id) {
   const curated = pack.curatedAt && localDate(new Date(pack.curatedAt));
   // Packs are featured on Mondays, so that's the first guess.
   const setRelease = () => editEvent(release ?? { type: "pack", packId: id, date: curated ? groupStart(curated, "week") : addDays(groupStart(today(), "week"), 7) });
-  const isAbout = (e) => e.packId === id;
-  const events = db.allEvents.filter(isAbout);
+  // Also what happened to its maps, as that explains most peaks.
+  const events = [...db.allEvents, ...db.otherEvents].filter((e) => e.packId === id || pack.maps.includes(e.mapId))
+    .sort((a, b) => b.date.localeCompare(a.date) || !!b.packId - !!a.packId);
   const head = washed(pack, h("div", { class: "maphead" }, coverBox(pack, 128), h("div", {}, h("h1", {}, pack.name),
     h("div", { class: "facts" },
       fact("pack", release ? releasedOn(release) : "No release date yet"),
@@ -1282,7 +1303,7 @@ function packPage(id) {
       tile("Maps", int(maps.length), mine.length === maps.length ? "All uploaded by you" : `${mine.length} uploaded by you, with ${int(mine.reduce((n, m) => n + m.up, 0))} upvotes`, "c-total")),
     pendingNote,
     filters(),
-    chartCards(rows, { id, ids: pack.maps, isAbout, notice }),
+    chartCards(rows, { id, ids: pack.maps, events, notice }),
     h("section", { class: "card" }, h("h2", {}, "Maps in this pack"), notice && h("p", { class: "hint" }, notice), table([
       { name: "Map", value: (r) => r.map.song, cell: (r) => mapLink(r.map) },
       { name: "Mappers", value: (r) => r.map.mappers[0].name, cell: (r) => r.map.mappers.map((m) => m.name).join(", ") },
@@ -1292,8 +1313,8 @@ function packPage(id) {
       { name: "Downvotes", value: (r) => r.down, cell: (r) => int(r.down), num: true },
       { name: "Rating", value: (r) => r.score, cell: (r) => percent(r.score), num: true },
     ].filter(Boolean), maps, { sort: played ? 4 : 3 })),
-    h("section", { class: "card" }, h("h2", {}, "Events related to this pack"),
-      events.length ? h("ul", { class: "list" }, events.map((e) => eventItem(e, { onPageOf: id }))) : h("p", { class: "empty" }, "No events yet.")),
+    h("section", { class: "card" }, h("h2", {}, "Events related to this pack and its maps"),
+      events.length ? longList(events.map((e) => eventItem(e, { onPageOf: id }))) : h("p", { class: "empty" }, "No events yet.")),
   ];
 }
 

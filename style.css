@@ -363,6 +363,7 @@ footer { font-size: 13px; }
 .tip-event { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; }
 
 /* ---- Tables and lists ---- */
+.longlist > button { margin-top: 12px; }
 .scroll { overflow-x: auto; margin-top: 10px; }
 table { border-collapse: collapse; width: 100%; }
 th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #3f3f3f; }
