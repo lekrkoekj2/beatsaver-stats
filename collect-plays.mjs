@@ -1,5 +1,5 @@
 // Counts the new and improved scores on ScoreSaber and BeatLeader, once a day after midnight (see README.md).
-// A day that's stored never changes. If this fails nothing is stored, and the next run tries again.
+// A day that's stored never changes. If this fails nothing is stored, and a later run tries again: at most 3 times a day.
 import { countPlays } from "./count-plays.mjs";
 import { addDays, get, localDate, read, sleep, startOf, write } from "./lib.mjs";
 
@@ -13,6 +13,15 @@ const stored = { ...read(fileOf(addDays(`${day.slice(0, 7)}-01`, -1)), {}), ...r
 const lastDay = Object.keys(stored).sort().at(-1);
 if (lastDay >= day) {
   console.log(`The plays of ${day} are already stored`);
+  process.exit(0);
+}
+
+// Every try takes about a thousand requests, so spread them over the day: hours to wait after the first and second one.
+const WAIT = [2, 9];
+const failed = read("plays-failed.json", {});
+const tries = failed.day === day ? failed.tries : 0;
+if (tries > WAIT.length || (tries && now - Date.parse(failed.at) < WAIT[tries - 1] * 36e5)) {
+  console.log(`::warning::The plays of ${day} failed ${tries} time(s), ${tries > WAIT.length ? "not trying again today" : "waiting before the next try"}`);
   process.exit(0);
 }
 const from = startOf(lastDay ? addDays(lastDay, 1) : day), to = startOf(addDays(day, 1));
@@ -152,6 +161,7 @@ try {
   write("play-boards.json", boards);
   console.log(`${day}: ${all.new} new plays, ${all.improved} improved scores, ${results.length} maps, ${requests} requests in ${Math.round((Date.now() - now) / 1000)} s`);
 } catch (err) {
-  console.log(`::warning::The plays of ${day} couldn't be counted, the next run tries again: ${err.message}`);
+  write("plays-failed.json", { day, tries: tries + 1, at: new Date(now).toISOString() });
+  console.log(`::warning::The plays of ${day} couldn't be counted (try ${tries + 1} of ${WAIT.length + 1}): ${err.message}`);
 }
 process.exit(0);

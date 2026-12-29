@@ -6,6 +6,9 @@ Collects the stats of my BeatSaver maps every day and shows them on a GitHub Pag
 publishes the site. Each run overwrites the numbers of the current day (Amsterdam time), so a late or failed run doesn't
 lose the day. After midnight, [collect-plays.mjs](collect-plays.mjs) also counts the plays of the day before. To take a snapshot right now: Actions → Collect and publish → Run workflow.
 
+While the site is open, it also looks at the vote totals of the profile on BeatSaver every minute, and only if those changed at the
+votes of all maps. That's only shown, not stored.
+
 | File in `data/` | Contents |
 | --- | --- |
 | `totals.json` | Profile totals per day. Up to 24 December 2026 they come from an older spreadsheet. |
@@ -17,6 +20,7 @@ lose the day. After midnight, [collect-plays.mjs](collect-plays.mjs) also counts
 | `plays/YYYY-MM.json` | Per day and map: `[new on both sites, new only on BeatLeader, new only on ScoreSaber, improved, ScoreSaber total, BeatLeader total]`. |
 | `plays-estimated.json` | Per map: the new plays per day before the exact counting started, with each player's latest score as their new play, and how many of those were on both sites or only on ScoreSaber. From a one-time run of [import-plays.mjs](import-plays.mjs). |
 | `play-boards.json` | The last known number of scores per difficulty, to compare with the next day. |
+| `plays-failed.json` | How often counting the plays of a day failed. It's tried at most 3 times a day, spread out. Delete this file to try again sooner. |
 | `auto-events.json` | Rankings, new versions and removals noticed by the collector. |
 | `events.json` | Events added by hand on the site. |
 

@@ -1,5 +1,5 @@
 // Reads the data files next to the site, and saves events through the GitHub API.
-import { BRANCH, REPO } from "./config.js";
+import { BRANCH, PROFILE, REPO } from "./config.js";
 
 const local = location.hostname === "localhost";
 const fileUrl = (name) => `${local ? "/api" : "https://api.github.com"}/repos/${REPO}/contents/data/${name}.json`;
@@ -101,6 +101,19 @@ const fromBeatSaver = (map) => ({
   mappers: [map.uploader, ...(map.collaborators ?? [])].map(({ id, name }) => ({ id, name })),
   uploaded: map.uploaded, curatedAt: map.curatedAt ?? null, cover: map.versions.find((v) => v.state === "Published")?.coverURL ?? null,
 });
+
+// For live votes: one small request to see if anything changed, and the votes themselves when it did.
+export const getProfile = async () => (await beatSaver(`/users/id/${PROFILE.id}`)).stats;
+const withVotes = (map) => ({
+  map: { ...fromBeatSaver(map), diffs: [], tags: map.tags ?? [], ssRanked: !!map.ranked, blRanked: !!map.blRanked },
+  votes: [map.stats.upvotes, map.stats.downvotes, map.stats.score, map.stats.reviews ?? 0],
+});
+export async function getVotes(ids) {
+  const parts = [];
+  for (let i = 0; i < ids.length; i += 50) parts.push(...Object.values(await beatSaver(`/maps/ids/${ids.slice(i, i + 50).join(",")}`)));
+  return parts.filter(Boolean).map(withVotes);
+}
+export const getNewestMaps = async () => (await beatSaver(`/maps/uploader/${PROFILE.id}/0`)).docs.map(withVotes);
 
 // Looks up maps that the collector doesn't know yet. Maps that aren't published are left out.
 export const lookUp = async (ids) => Object.values(await beatSaver(`/maps/ids/${ids.join(",")}`)).filter(Boolean).map(fromBeatSaver);

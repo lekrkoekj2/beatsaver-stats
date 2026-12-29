@@ -23,6 +23,15 @@ const logo = () => h("a", { class: "logo", href: "#/", "aria-label": "BeatSaver 
 const avatar = () => h("img", { class: "avatar", src: `https://cdn.beatsaver.com/avatar/${PROFILE.id}.jpg`, alt: "" });
 const profileUrl = `https://beatsaver.com/profile/${PROFILE.id}`;
 
+const liveText = h("span", {});
+const live = h("div", { class: "item live-state", hidden: true }, h("span", { class: "ico" }, h("i", {})), liveText);
+export function setLive(on, title) {
+  live.hidden = false;
+  live.classList.toggle("off", !on);
+  liveText.textContent = on ? "Live votes" : "Votes aren't live";
+  live.title = title;
+}
+
 const lockLabel = h("span", {});
 const lockIcon = h("span", { class: "ico" });
 const lock = h("button", { class: "item", type: "button" }, lockIcon, lockLabel);
@@ -52,7 +61,7 @@ export function buildShell(onLock) {
     h("nav", {}, NAV.map(([page, label, name]) =>
       h("a", { class: "item", href: `#/${page}`, "data-page": page, title: label }, h("span", { class: "ico" }, icon(name)), h("span", {}, label)))),
     h("div", { class: "grow" }),
-    lock, collapse,
+    live, lock, collapse,
     h("a", { class: "profile", href: profileUrl, target: "_blank", rel: "noopener", title: "BeatSaver profile (opens in a new tab)" },
       avatar(), h("span", { class: "profile-text" }, h("span", { class: "name" }, PROFILE.name),
         h("span", { class: "profile-link" }, "BeatSaver profile", icon("external-link-alt")))),

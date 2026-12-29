@@ -30,7 +30,7 @@ export async function get(url, { missing = false, before } = {}) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.json();
     } catch (err) {
-      if (attempt === 5) throw new Error(`${url} failed after ${attempt} attempts: ${err.message}`);
+      if (attempt === 5 || err.message === "HTTP 400") throw new Error(`${url} failed after ${attempt} attempts: ${err.message}`);
       await sleep(2 ** attempt * 1000);
     }
   }

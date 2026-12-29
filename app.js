@@ -2,8 +2,8 @@ import { chart, counter, hideTip, withTip } from "./chart.js";
 import { REPO, TIME_ZONE } from "./config.js";
 import { h } from "./dom.js";
 import { icon } from "./icons.js";
-import { buildShell, setGlow, setLocked, updateShell } from "./shell.js";
-import { clearToken, getToken, load, lookUp, searchMaps, unlock, updateEvents, updatePlans } from "./store.js";
+import { buildShell, setGlow, setLive, setLocked, updateShell } from "./shell.js";
+import { clearToken, getNewestMaps, getProfile, getToken, getVotes, load, lookUp, searchMaps, unlock, updateEvents, updatePlans } from "./store.js";
 
 const main = document.getElementById("main");
 
@@ -243,6 +243,11 @@ function playsTile(ids) {
 const importedNotice = () => `Score tracking started on ${medium(db.exactFrom)}, so data from before that date might be inaccurate.`;
 // The totals of the chosen period, next to a chart's title. They count from what they last showed on this page.
 let counted = { page: null, last: {} };
+// A total that counts on when new votes come in, and is just there when the page opens.
+function ticking(name, n) {
+  const from = countFrom(`total ${name}`, n);
+  return quiet ? counter(from, n, int) : int(n);
+}
 function countFrom(name, n) {
   if (counted.page !== location.hash) counted = { page: location.hash, last: {} };
   const from = counted.last[name] ?? 0;
@@ -572,7 +577,7 @@ function chartCards(rows, about) {
     );
   };
   drawCharts = () => draw(false);
-  draw(true);
+  draw(!quiet);
   return box;
 }
 
@@ -583,8 +588,11 @@ const tile = (label, value, detail, color) =>
   h("div", { class: `tile ${color ?? ""}` }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), detail && h("div", { class: "detail" }, detail));
 
 // columns: [{ name, value (sorting), cell (display), num }]
+const kept = new Map(); // how lists on this page were sorted or opened, so new numbers don't undo it
 function table(columns, rows, { sort = 0, descending = true } = {}) {
   const body = h("tbody"), headRow = h("tr");
+  const key = `${location.hash} ${columns[0].name}`;
+  if (kept.has(key)) [sort, descending] = kept.get(key);
   const draw = () => {
     const col = columns[sort];
     const sorted = [...rows].sort((a, b) => {
@@ -599,6 +607,7 @@ function table(columns, rows, { sort = 0, descending = true } = {}) {
       onclick: () => {
         descending = i === sort ? !descending : !!c.num;
         sort = i;
+        kept.set(key, [sort, descending]);
         draw();
         headRow.children[i].firstChild.focus();
       },
@@ -644,9 +653,10 @@ function eventItem(event, { withDate = true, onPageOf } = {}) {
 
 // Starts with the first ten, the rest is one click away.
 function longList(items) {
+  const key = `${location.hash} list`;
   const list = h("ul", { class: "list" }, items.slice(0, 10));
-  if (items.length <= 12) { list.append(...items.slice(10)); return list; }
-  const more = h("button", { type: "button", onclick: () => { list.append(...items.slice(10)); more.remove(); } }, `Show all ${items.length} events`);
+  if (items.length <= 12 || kept.get(key)) { list.append(...items.slice(10)); return list; }
+  const more = h("button", { type: "button", onclick: () => { kept.set(key, true); list.append(...items.slice(10)); more.remove(); } }, `Show all ${items.length} events`);
   return h("div", { class: "longlist" }, list, more);
 }
 
@@ -953,8 +963,8 @@ function overview() {
 
   return [
     h("div", { class: "tiles" },
-      tile("Upvotes", int(now.up), now.partial ? `${signed(now.dUp)} today so far` : `${signed(now.dUp)} on ${short(now.date)}`, "c-up"),
-      tile("Downvotes", int(now.down), now.partial ? `${signed(now.dDown)} today so far` : `${signed(now.dDown)} on ${short(now.date)}`, "c-down"),
+      tile("Upvotes", ticking("up", now.up), now.partial ? `${signed(now.dUp)} today so far` : `${signed(now.dUp)} on ${short(now.date)}`, "c-up"),
+      tile("Downvotes", ticking("down", now.down), now.partial ? `${signed(now.dDown)} today so far` : `${signed(now.dDown)} on ${short(now.date)}`, "c-down"),
       tile("Average rating", percent(now.score), `${Object.values(db.maps).filter((m) => !m.removed).length} maps`, "c-score"),
       tile("Upvotes per day, last 7 days", one(week), `${one(before)} the 7 days before`, "c-pace"),
       playsTile(),
@@ -1227,7 +1237,7 @@ function mapPage(id) {
       h("div", { class: "pills" }, statusOf(map).filter((x) => x !== "Curated" && !x.startsWith("Ranked")).map(pill)),
       h("a", { href: `https://beatsaver.com/maps/${encodeURIComponent(id)}`, target: "_blank", rel: "noopener" }, "Open on BeatSaver ", icon("external-link-alt"))))),
     h("div", { class: "tiles" },
-      tile("Upvotes", int(now.up), now.dUp == null ? null : `${signed(now.dUp)} ${now.partial ? "today so far" : `on ${short(now.date)}`}`, "c-up"),
+      tile("Upvotes", ticking("up", now.up), now.dUp == null ? null : `${signed(now.dUp)} ${now.partial ? "today so far" : `on ${short(now.date)}`}`, "c-up"),
       tile("Downvotes", int(now.down), null, "c-down"), tile("Rating", percent(now.score), null, "c-score"), playsTile([id]), tile("Reviews", int(now.reviews), null, "c-total")),
     filters(),
     chartCards(rows, { id, ids: [id], events, notice: trackingNotice([id]) }),
@@ -1371,15 +1381,15 @@ function render() {
   if (!db) return;
   hideTip();
   drawCharts = null;
+  if (!quiet) drawnAt = Date.now();
   const [, page = "", arg] = location.hash.split("/");
   const pages = { "": overview, day: () => dayPage(arg), maps: mapsPage, map: () => mapPage(arg), packs: packsPage, pack: () => packPage(arg), events: eventsPage };
-  const last = series.at(-1);
-  const age = (Date.now() - Date.parse(last.at)) / 36e5;
+  const age = (Date.now() - Date.parse(db.collectedAt)) / 36e5;
   main.replaceChildren(...[
     age > 12 && h("p", { class: "banner", role: "alert" }, `The last snapshot is ${int(age)} hours old. `,
       h("a", { href: `https://github.com/${REPO}/actions`, target: "_blank", rel: "noopener" }, "Check the collector on GitHub")),
     ...(pages[page] ?? notFound)().flat(),
-    h("footer", { class: "dim" }, `Last snapshot ${new Date(last.at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: TIME_ZONE })}`),
+    h("footer", { class: "dim" }, `Last snapshot ${new Date(db.collectedAt).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: TIME_ZONE })}`),
   ].filter(Boolean));
   const tab = { map: "maps", pack: "packs" }[page] ?? page;
   updateShell(tab);
@@ -1392,9 +1402,14 @@ function render() {
 async function start() {
   main.replaceChildren(h("p", { class: "empty" }, "Loading…"));
   try {
-    prepare(await load());
+    receive(await load());
     if (!series.length || !db.trackedDates.length) throw new Error("There are no snapshots in the repository yet.");
     setLocked(!getToken());
+    // Start with the newest votes, unless BeatSaver is slow.
+    drawnAt = Infinity;
+    checkedAt = 0;
+    await Promise.race([tick(), new Promise((done) => setTimeout(done, 1500))]);
+    outdated = false;
     render();
   } catch (err) {
     db = null;
@@ -1410,17 +1425,92 @@ function stick() {
 }
 addEventListener("scroll", stick, { passive: true });
 
-addEventListener("hashchange", () => { render(); scrollTo(0, 0); });
+addEventListener("hashchange", () => { kept.clear(); render(); scrollTo(0, 0); });
 buildShell(() => {
   if (!getToken()) return unlockDialog();
   clearToken();
   start();
 });
-// Fetch new numbers when returning to a tab that has been open for a while.
-let loadedAt = Date.now();
-document.addEventListener("visibilitychange", async () => {
-  if (document.hidden || !db || document.querySelector("dialog") || Date.now() - loadedAt < 30 * 60e3) return;
+// ---------- Live votes ----------
+// While the site is on screen it looks at the vote totals of the profile every minute, and only when those changed at the votes of all maps.
+// Nothing of this is stored: that's what the collector does. Its files are loaded again every half hour.
+const LIVE_EVERY = 60e3, RELOAD_EVERY = 30 * 60e3;
+let quiet = false; // drawing the same page with new numbers, so nothing has to animate in
+let drawnAt = Infinity; // when the page last animated in
+let loadedAt = Date.now(), checkedAt = 0, wait = LIVE_EVERY, checking = false, outdated = false;
+
+function receive(data) {
+  data.collectedAt = data.totals[Object.keys(data.totals).sort().at(-1)]?.at;
   loadedAt = Date.now();
-  try { prepare(await load()); render(); } catch (err) { console.warn("Refresh failed", err); }
-});
+  prepare(data);
+}
+
+// Returns whether there was anything new.
+async function checkVotes() {
+  const target = db, day = today();
+  const profile = await getProfile();
+  const mine = Object.values(target.maps).filter((m) => !m.removed).map((m) => m.id);
+  const known = target.totals[Object.keys(target.totals).sort().at(-1)];
+  if (target.totals[day] && known.up === profile.totalUpvotes && known.down === profile.totalDownvotes && known.maps === profile.totalMaps) return false;
+  const others = allPacks().flatMap((pack) => pack.maps).filter((id) => !target.maps[id]);
+  const found = await getVotes([...new Set([...mine, ...others])]);
+  if (profile.totalMaps !== mine.length) found.push(...(await getNewestMaps()).filter(({ map }) => !target.maps[map.id]));
+  if (db !== target) return false; // loaded again in the meantime
+  const own = { ...target.daily[day] }, rest = { ...target.packDaily[day] };
+  const isOther = new Set(others);
+  for (const { map, votes } of found) {
+    if (isOther.has(map.id)) { target.packMaps[map.id] ??= map; rest[map.id] = votes; continue; }
+    target.maps[map.id] ??= map;
+    target.maps[map.id].curatedAt = map.curatedAt;
+    own[map.id] = votes;
+  }
+  target.daily[day] = own;
+  target.packDaily[day] = rest;
+  target.totals[day] = {
+    at: new Date().toISOString(), up: profile.totalUpvotes, down: profile.totalDownvotes,
+    score: +(profile.avgScore / 100).toFixed(4), maps: profile.totalMaps,
+  };
+  prepare(target);
+  return true;
+}
+
+// Not while you're in the middle of something on the page.
+const isBusy = () => Date.now() - drawnAt < 2500 || document.querySelector("dialog, details.menu[open], .drawer") || !document.getElementById("tip").hidden
+  || document.activeElement?.matches("main input, main svg");
+function redraw() {
+  if (isBusy()) return;
+  outdated = false;
+  if (location.hash.startsWith("#/events")) return; // no votes there
+  const y = scrollY;
+  main.style.minHeight = `${main.offsetHeight}px`;
+  quiet = true;
+  try { render(); } finally { quiet = false; }
+  scrollTo({ top: y, behavior: "instant" });
+  requestAnimationFrame(() => requestAnimationFrame(() => { main.style.minHeight = ""; }));
+}
+
+async function tick() {
+  if (document.hidden || !db) return;
+  if (outdated) redraw();
+  if (checking || Date.now() - checkedAt < wait) return;
+  checking = true;
+  checkedAt = Date.now();
+  try {
+    if (Date.now() - loadedAt > RELOAD_EVERY && !document.querySelector("dialog")) {
+      const before = db, fresh = await load();
+      if (db === before && !document.querySelector("dialog")) { receive(fresh); outdated = true; }
+    }
+    if (await checkVotes()) outdated = true;
+    wait = LIVE_EVERY;
+    setLive(true, `Checked at ${new Date().toLocaleTimeString("en-GB", { timeStyle: "short", timeZone: TIME_ZONE })}`);
+  } catch (err) {
+    wait = Math.min(wait * 2, 15 * 60e3); // leave BeatSaver alone when it has problems
+    console.warn("Couldn't check for new votes", err);
+    setLive(false, "BeatSaver couldn't be reached, trying again later");
+  }
+  checking = false;
+  if (outdated) redraw();
+}
+setInterval(tick, 5000);
+document.addEventListener("visibilitychange", tick);
 start();
